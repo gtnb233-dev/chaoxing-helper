@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# Runtime logs & local credentials
+*.log
+cookies.txt
+
+# Exported course data & backups
+data/*.bak
+data/works_export.json
+data/*.todo.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
