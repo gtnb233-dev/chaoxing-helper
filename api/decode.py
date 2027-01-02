@@ -11,7 +11,6 @@ from typing import List, Dict, Tuple, Any, Optional
 
 from bs4 import BeautifulSoup, NavigableString
 
-from api.font_decoder import FontDecoder
 from api.logger import logger
 
 
@@ -48,6 +47,41 @@ def decode_course_list(html_text: str) -> List[Dict[str, str]]:
         }
         course_list.append(course_detail)
 
+    if not course_list:
+        for li in soup.select("li.course"):
+            if li.select_one("a.not-open-tip") or li.select_one("div.not-open-tip"):
+                continue
+            cid = str(li.attrs.get("courseid") or li.attrs.get("courseId") or "").strip()
+            clazz = str(li.attrs.get("clazzid") or li.attrs.get("clazzId") or "").strip()
+            if not (cid and clazz):
+                continue
+            cpi = str(li.attrs.get("personid") or li.attrs.get("personId") or "").strip()
+            if not cpi:
+                a_tag = li.select_one("a[href*='cpi=']")
+                if a_tag:
+                    m_cpi = re.search(r"cpi=([^&]+)", str(a_tag.attrs.get("href", "")))
+                    if m_cpi:
+                        cpi = m_cpi.group(1)
+            name_el = li.select_one("span.course-name")
+            title = (name_el.attrs.get("title") if name_el else "") or (name_el.get_text(strip=True) if name_el else "")
+            p_tags = li.select("div.course-info p")
+            teacher = ""
+            if len(p_tags) >= 2:
+                teacher = str(p_tags[1].attrs.get("title") or p_tags[1].get_text(strip=True) or "")
+            elif p_tags:
+                teacher = str(p_tags[0].attrs.get("title") or p_tags[0].get_text(strip=True) or "")
+            course_list.append({
+                "id": str(li.attrs.get("id") or f"course_{cid}_{clazz}"),
+                "info": "",
+                "roleid": "",
+                "clazzId": clazz,
+                "courseId": cid,
+                "cpi": cpi,
+                "title": str(title).strip(),
+                "desc": "",
+                "teacher": teacher.strip(),
+            })
+
     return course_list
 
 
@@ -79,6 +113,31 @@ def decode_course_folder(html_text: str) -> List[Dict[str, str]]:
     return course_folder_list
 
 
+def extract_course_enc(html_text: str) -> str:
+    """从 studentcourse 页面 HTML 提取课程章节跳转所需的 enc 校验值。"""
+    if not html_text:
+        return ""
+    try:
+        soup = BeautifulSoup(html_text, "lxml")
+        enc_input = soup.find("input", id="enc")
+        if enc_input is not None:
+            val = str(enc_input.get("value") or "").strip()
+            if val:
+                return val
+    except Exception:
+        pass
+    patterns = (
+        r'<input[^>]*\bid=["\']enc["\'][^>]*\bvalue=["\']([^"\']+)["\']',
+        r'<input[^>]*\bvalue=["\']([^"\']+)["\'][^>]*\bid=["\']enc["\']',
+        r'\bvar\s+enc\s*=\s*["\']([0-9a-fA-F]{16,64})["\']',
+    )
+    for pat in patterns:
+        match = re.search(pat, html_text, re.I)
+        if match:
+            return match.group(1).strip()
+    return ""
+
+
 def decode_course_point(html_text: str) -> Dict[str, Any]:
     """
     解析章节列表页面，提取章节点信息
@@ -87,12 +146,13 @@ def decode_course_point(html_text: str) -> Dict[str, Any]:
         html_text: 章节列表页面的HTML内容
         
     Returns:
-        章节信息字典，包含是否锁定状态和章节点列表
+        章节信息字典，包含是否锁定状态、课程 enc 和章节点列表
     """
     logger.trace("开始解码章节列表...")
     soup = BeautifulSoup(html_text, "lxml")
     course_point = {
         "hasLocked": False,  # 用于判断该课程任务是否是需要解锁
+        "enc": extract_course_enc(html_text),
         "points": [],
     }
 
@@ -104,6 +164,36 @@ def decode_course_point(html_text: str) -> Dict[str, Any]:
                 course_point["hasLocked"] = True
 
         course_point["points"].extend(points)
+
+    # 兼容 mooc1/mycourse/studentstudycourselist 容灾目录 DOM（div.posCatalog_select[id^="cur"]）
+    if not course_point["points"]:
+        for div in soup.select('div.posCatalog_select[id^="cur"]'):
+            m_id = re.match(r"^cur(\d{1,20})$", str(div.attrs.get("id") or ""))
+            if not m_id:
+                continue
+            pid = m_id.group(1)
+            name_el = div.select_one("span.posCatalog_name")
+            title = ""
+            if name_el is not None:
+                title = str(name_el.attrs.get("title") or name_el.get_text(" ", strip=True) or "").strip()
+            unfin_el = div.select_one("input.jobUnfinishCount")
+            job_count = str(unfin_el.attrs.get("value") or "0") if unfin_el is not None else "0"
+            tip_el = div.select_one("span.prevHoverTips")
+            tip_text = tip_el.get_text(" ", strip=True) if tip_el is not None else ""
+            is_finished = bool(div.select_one(".icon_Completed")) or ("已完成" in tip_text)
+            need_unlock = (not is_finished) and (
+                any(kw in tip_text for kw in ("解锁", "未开放", "完成上一", "闯关"))
+                or bool(div.select_one(".icon_lock, .lock_icon, [class*='lock']"))
+            )
+            if need_unlock:
+                course_point["hasLocked"] = True
+            course_point["points"].append({
+                "id": pid,
+                "title": title,
+                "jobCount": job_count,
+                "has_finished": is_finished,
+                "need_unlock": need_unlock,
+            })
 
     return course_point
 
@@ -129,18 +219,27 @@ def _extract_points_from_chapter(chapter_unit) -> List[Dict[str, Any]]:
         point_id = re.findall(r"^cur(\d{1,20})$", point.attrs["id"])[0]
         point_title = point.select_one("a.clicktitle").text.replace("\n", "").strip()
 
-        # 提取任务数量
+        # 提取任务数量与顺序解锁标记
         job_count = 1  # 默认为1
         need_unlock = False
+        hover_tips = point.select_one("span.bntHoverTips")
+        hover_text = hover_tips.text if hover_tips else ""
         if point.select_one("input.knowledgeJobCount"):
             job_count = point.select_one("input.knowledgeJobCount").attrs["value"]
-        elif point.select_one("span.bntHoverTips") and "解锁" in point.select_one("span.bntHoverTips").text:
+        if any(kw in hover_text for kw in ("解锁", "未开放", "完成上一", "闯关")):
             need_unlock = True
+        elif point.select_one(
+            ".icon_lock, .lock_icon, .catalog_lock, [class*='lock'], span.orangeNew"
+        ):
+            lock_el = point.select_one(".icon_lock, .lock_icon, .catalog_lock, [class*='lock']")
+            if lock_el is not None:
+                need_unlock = True
 
         # 判断是否已完成
         is_finished = False
-        if point.select_one("span.bntHoverTips") and "已完成" in point.select_one("span.bntHoverTips").text:
+        if hover_tips and "已完成" in hover_text:
             is_finished = True
+            need_unlock = False
 
         point_detail = {
             "id": point_id,
@@ -213,7 +312,16 @@ def _extract_job_info(cards_data: Dict[str, Any]) -> Dict[str, Any]:
         "cardid": defaults.get("cardid", ""),
         "cpi": defaults.get("cpi", ""),
         "qnenc": defaults.get("qnenc", ""),
-        "knowledgeid": defaults.get("knowledgeid", "")
+        "knowledgeid": defaults.get("knowledgeid", ""),
+        # 学校管控与人脸采集配置（用于服从禁倍速/禁拖拽及触发浏览器人脸联动）
+        "schooldoublespeed": defaults.get("schooldoublespeed"),
+        "ignoreVideoCtrl": defaults.get("ignoreVideoCtrl"),
+        "videoAutoPlay": defaults.get("videoAutoPlay"),
+        "startCapture": defaults.get("startCapture"),
+        "playingCapture": defaults.get("playingCapture"),
+        "captureInterval": defaults.get("captureInterval"),
+        "silentFaceCapture": defaults.get("silentFaceCapture"),
+        "chapterCapture": defaults.get("chapterCapture"),
     }
 
 
@@ -236,9 +344,24 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
 
         # 处理无job字段的特殊任务
         if card.get("job") is None:
+            card_type = str(card.get("type", "")).lower()
+            property_data = card.get("property") or {}
+            # 部分账号的直播卡片 job=None，只能靠 property 中的直播标识识别；
+            # 若不处理，这类直播在解析阶段被静默丢弃，导致任务点长期缺几个。
+            is_live_card = (
+                "live" in card_type
+                or property_data.get("liveId") is not None
+                or property_data.get("streamName") is not None
+                or property_data.get("vdoid") is not None
+            )
+            if is_live_card:
+                live_job = _process_live_task(card)
+                if live_job:
+                    job_list.append(live_job)
+                continue
             # 部分课程的作业(workid)卡片没有 job 字段，作业ID藏在 property._jobid 中。
             # 若不处理，这类作业会在解析阶段被丢弃，导致章节"标记已完成但作业从未提交"。
-            if card.get("type", "").lower() == "workid":
+            if card_type == "workid":
                 work_job = _process_work_task(card)
                 if work_job:
                     job_list.append(work_job)
@@ -291,6 +414,10 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
             work_job = _process_work_task(card)
             if work_job:
                 job_list.append(work_job)
+        elif card_type == "read":
+            read_job = _process_read_task(card)
+            if read_job:
+                job_list.append(read_job)
         else:
             logger.warning(f"Unknown card type: {card_type}")
             logger.warning(card)
@@ -322,15 +449,23 @@ def _process_live_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 
 def _process_read_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """处理阅读类型任务"""
-    if not (card.get("type") == "read" and not card.get("property", {}).get("read", False)):
+    if str(card.get("type", "")).lower() != "read":
         return None
-
+    prop = card.get("property") or {}
+    # 顶层 jobid 存在的是普通阅读，可直接走 readv2；只有 _jobid 的是专题阅读(readjobv2)
+    read_jobid = card.get("jobid") or prop.get("jobid") or ""
+    djobid = prop.get("_jobid") or ""
+    jobid = read_jobid or djobid
+    jtoken = card.get("jtoken") or prop.get("jtoken") or ""
     return {
-        "title": card.get("property", {}).get("title", ""),
+        "title": prop.get("title", ""),
         "type": "read",
-        "id": card.get("property", {}).get("id", ""),
-        "jobid": card.get("jobid", ""),
-        "jtoken": card.get("jtoken", ""),
+        "id": prop.get("id", ""),
+        "jobid": jobid,
+        "read_jobid": read_jobid,
+        "djobid": djobid,
+        "special": bool(djobid and not read_jobid),
+        "jtoken": jtoken,
         "mid": card.get("mid", ""),
         "otherinfo": card.get("otherInfo", ""),
         "enc": card.get("enc", ""),
@@ -408,6 +543,8 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     font_decoder = None
 
     if has_font_encryption:
+        from api.font_decoder import FontDecoder
+
         font_decoder = FontDecoder(html_content)
     else:
         logger.warning("未找到字体文件，可能是未加密的题目不进行解密")

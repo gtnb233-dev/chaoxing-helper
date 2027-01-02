@@ -11,29 +11,60 @@
 import itertools
 import json
 import os
+import random
 import re
-import time
+import threading
 
 from loguru import logger
 
+from api.bank_store import BankStore, normalize_question_key, resolve_bank_dir
 from api.config import GlobalConst as gc
+from api.scheduler import wait_or_cancel
 
 QUIZ_DATA_URL = "https://mooc1.chaoxing.com/mooc-ans/richvideo/initdatawithviewerV2"
 QUIZ_VALIDATION_URL = "https://mooc1.chaoxing.com/mooc-ans/question/quiz-validation"
 
-_PUNCT_RE = re.compile(r"[\s\u3000，。、！？；：,.!?;:()（）\[\]【】\"“”‘’'\-_/\\|<>《》]+")
+_BANK_CACHE = {}
+_BANK_CACHE_LOCK = threading.Lock()
 
 
 def normalize_stem(text):
-    return _PUNCT_RE.sub("", str(text or "")).lower()
+    return normalize_question_key(text)
+
+
+def _resolve_video_bank_path(path=None, bank_dir=""):
+    if path:
+        return path
+    env_bank = str(os.environ.get("CX_ANSWER_BANK", "") or "").strip()
+    if env_bank:
+        return env_bank
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    resolved_dir = resolve_bank_dir(str(bank_dir or ""), project_root=root, prefer_existing_only=True)
+    return os.path.join(resolved_dir, "answers.json")
+
+
+def _get_cached_bank(path=None, bank_dir=""):
+    resolved = _resolve_video_bank_path(path=path, bank_dir=bank_dir)
+    norm_path = os.path.normcase(os.path.abspath(resolved))
+    try:
+        st = os.stat(resolved)
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    with _BANK_CACHE_LOCK:
+        cached = _BANK_CACHE.get(norm_path)
+        if cached and cached[0] == sig:
+            return cached[1]
+        bank = AnswerBank(resolved)
+        _BANK_CACHE[norm_path] = (sig, bank)
+        return bank
 
 
 class AnswerBank:
     """本地题库: answers.json 中 questions 字段为 {题干: 答案}, 答案形如 'A' 或 'A,B'."""
 
     def __init__(self, path=None):
-        self.path = path or os.environ.get("CX_ANSWER_BANK") or os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "answers.json")
+        self.path = path or _resolve_video_bank_path()
         self._entries = {}
         self._load()
 
@@ -88,9 +119,12 @@ def _candidate_answers(letters, qtype):
     qtype = str(qtype or "")
     if "多选" in qtype:
         ordered = []
-        for size in range(1, len(letters) + 1):
+        # 多选题通常至少 2 个正确选项，优先枚举 2 项及以上组合，最后补单项兜底
+        for size in range(2, len(letters) + 1):
             for combo in itertools.combinations(letters, size):
                 ordered.append(",".join(combo))
+        for letter in letters:
+            ordered.append(letter)
         return ordered
     # 判断题 / 单选题 / 未知: 先逐项
     return list(letters)
@@ -120,10 +154,24 @@ class VideoQuizSolver:
         self.rechecked = set()
         self._bank = None
 
+    def _resolve_cx_bank_dir(self):
+        if self.cx is not None:
+            kw = getattr(self.cx, "kwargs", None)
+            if isinstance(kw, dict) and str(kw.get("bank_dir") or "").strip():
+                return str(kw.get("bank_dir")).strip()
+            tiku = getattr(self.cx, "tiku", None)
+            if tiku is not None:
+                if str(getattr(tiku, "bank_dir", "") or "").strip():
+                    return str(getattr(tiku, "bank_dir")).strip()
+                for sub in (getattr(tiku, "providers", None) or []):
+                    if str(getattr(sub, "bank_dir", "") or "").strip():
+                        return str(getattr(sub, "bank_dir")).strip()
+        return str(os.environ.get("CHAOXING_BANK_DIR", "") or "").strip()
+
     @property
     def bank(self):
         if self._bank is None:
-            self._bank = AnswerBank()
+            self._bank = _get_cached_bank(bank_dir=self._resolve_cx_bank_dir())
         return self._bank
 
     # ---------- 拉取 ----------
@@ -273,6 +321,7 @@ class VideoQuizSolver:
             except Exception as exc:
                 logger.debug("外部题库查询失败: {}", exc)
         # 3) 枚举选项
+        enumerated = False
         if not chosen:
             for cand in _candidate_answers(letters, qtype):
                 if cand in tried:
@@ -281,23 +330,65 @@ class VideoQuizSolver:
                 ok, verdict = self._try(quiz, letters, descriptions, cand)
                 if ok:
                     chosen = cand
+                    enumerated = True
                     logger.info("视频弹题[枚举]作答正确: {} -> {}", stem[:50], cand)
                     break
-                time.sleep(0.2)
+                wait_or_cancel(0.2)
         if chosen:
             self.answers[rid] = chosen
+            # 自动沉淀：服务端校验确认正确的弹题回写本地题库（含外部/枚举新题）
+            if enumerated or bank_raw is None:
+                try:
+                    self._persist_video_answer(stem, chosen, descriptions, qtype)
+                except Exception as exc:
+                    logger.debug("视频弹题自动沉淀跳过: {}", exc)
             return True
         logger.warning("视频弹题作答失败: {} (已尝试: {})", stem[:60], tried)
         return False
 
+    def _persist_video_answer(self, stem, chosen, descriptions, qtype):
+        if not stem or not chosen:
+            return
+        # 更新内存缓存，同进程后续无需重复枚举
+        self.bank._entries[normalize_stem(stem)] = chosen
+        # 尊重 auto_harvest_bank 配置开关（未配置 cx 时默认允许独立沉淀）
+        if self.cx is not None:
+            kw = getattr(self.cx, "kwargs", None)
+            if isinstance(kw, dict) and "auto_harvest_bank" in kw and not kw.get("auto_harvest_bank"):
+                return
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        raw_dir = self._resolve_cx_bank_dir()
+        resolved_dir = resolve_bank_dir(raw_dir, project_root=root, prefer_existing_only=False)
+        store = BankStore(resolved_dir, project_root=root)
+        store.upsert_video_answer(stem, chosen)
+        # 若有选项原文，也一并晋升到考试主库（抗乱序），绝不写向项目根目录
+        chosen_letters = [c.strip().upper() for c in str(chosen).split(",") if c.strip()]
+        ans_texts = [descriptions.get(l, "").strip() for l in chosen_letters if descriptions.get(l, "").strip()]
+        if ans_texts:
+            store.upsert_exam_entries(
+                [{"stem": stem, "type": qtype or "", "answer_texts": ans_texts}],
+                overwrite=False,
+                refresh_exports=False,
+            )
+
     # ---------- 对外接口 ----------
-    def prepare(self):
+    def prepare(self, solve_immediately: bool = False):
+        """默认仅拉取弹题元数据，不在视频第 0 秒提前提交，避免“未播先答”风控特征。"""
         self.quizzes = self._fetch()
         if not self.quizzes:
             return
         logger.info("检测到视频弹题 {} 道 ({})", len(self.quizzes), self.job.get("name"))
+        if solve_immediately:
+            for q in self.quizzes:
+                self._solve(q)
+            return
         for q in self.quizzes:
-            self._solve(q)
+            try:
+                start = float(q.get("startTime") or 0)
+            except (TypeError, ValueError):
+                start = 0.0
+            if start <= 0:
+                self._solve(q)
 
     def check_due(self, play_time):
         if not self.quizzes:
@@ -314,10 +405,13 @@ class VideoQuizSolver:
                 continue
             ans = self.answers.get(rid)
             if not ans:
+                wait_or_cancel(random.uniform(2.0, 4.5))
                 self._solve(q)
                 ans = self.answers.get(rid)
-            if ans:
-                ok, verdict = self._try(q, *_get_letters(q), ans)
-                logger.info("播放至弹题时间点 {:.0f}s, 复核作答 {}: {}, 题干: {}", start, ans,
-                            "正确" if ok else f"未通过 {verdict}", str(q.get("description", ""))[:40])
+                if ans:
+                    logger.info("播放至弹题时间点 {:.0f}s, 已提交作答 {}: 题干: {}", start, ans,
+                                str(q.get("description", ""))[:40])
+            else:
+                logger.info("播放至弹题时间点 {:.0f}s, 该弹题已完成作答 {}: 题干: {}", start, ans,
+                            str(q.get("description", ""))[:40])
             self.rechecked.add(rid)

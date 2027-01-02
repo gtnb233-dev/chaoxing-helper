@@ -1,0 +1,47 @@
+超星学习助手（单一 Python 便携核心版）
+============================================
+
+一、唯一入口（cx.cmd）
+1. 双击 cx.cmd（无参数）：进入 4 项极简交互菜单（Plan B）：
+   - 1. 查看全部课程任务点进度
+   - 2. 一键全自动学习与在线考试（直接回车即单课多线程刷课 + 100% 后自动考试，内含仅考试/重考/续考/收割）
+   - 3. 本地题库中心（统计 / 搜题 / 收割 / 合并 / 导出）
+   - 4. 账号凭据管理（Windows 加密保存 / 清除）
+2. 命令行子命令直达（默认读取同目录 config.ini，保留调用方当前目录以支持相对路径）：
+   - cx.cmd auth set                  首次加密保存学习通账密至 Windows 凭据管理器（项目目录零明文）
+   - cx.cmd auth status / clear       查看或清除已保存凭据
+   - cx.cmd status [课程ID...]        查看平台真实任务点进度与进度条
+   - cx.cmd study [课程ID...]         默认单课 4 线程纯协议学习（遇顺序锁自动串行；需过人脸时加 --video-mode auto）
+   - cx.cmd exam                      自动处理待做在线考试（低覆盖率保草稿）
+   - cx.cmd exam retake <课程ID>      安全重考（校验剩余重考次数与取最高分策略）
+   - cx.cmd exam resume <课程ID>      补库后继续作答当前进行中的考卷并交卷
+   - cx.cmd exam harvest [课程ID]     仅从已交考卷收割正确答案回主库
+   - cx.cmd bank stats                查看唯一本地题库统计
+   - cx.cmd bank search <关键词>      离线检索本地题库
+   - cx.cmd bank harvest              登录收割全部已交考卷与已批阅测验写入主库
+   - cx.cmd bank merge <路径>         合并外部题库目录或 JSON 回主库
+   - cx.cmd bank export               刷新导出 chaoxing_bank.csv 与 chaoxing_bank_merged.json
+3. 可选原生加速入口 cx-fast.cmd（与 cx.cmd 子命令等价，调用 native\target\release\cx-native.exe，共享同一份 config.ini 与本地题库）：
+   - 支持 status / study / bank stats|search|merge|export / auth status / check-config / menu 等原生子命令；
+   - exam、bank harvest 以及 study 完成后的自动考试会桥接回内置便携 Python 浏览器层；加 --no-bridge 可禁用桥接；
+   - 从任意目录调用都能定位程序目录的 config.ini；默认入口仍为 cx.cmd，不习惯原生入口时无需使用。
+
+二、核心约束与机制
+- 唯一本地题库真源：E:\Project\chaoxing-bank-local（考试/章节/视频弹题三库互通、自动收割、无项目内冗余副本）。
+- 网络直连：本机开启 FlClash TUN (Fake-IP 198.18.x.x) 时，自动绑定物理网卡 + AliDNS DoH 直连国内超星域名（覆盖主协议、验证码与按需浏览器）。
+- 隐私安全：禁止在 config.ini 存放明文账号密码；统一由 Windows 凭据管理器（DPAPI）加密保管，也支持一次性环境变量 CX_RUN_USER / CX_RUN_PASS。
+- 默认策略（Plan A 速度优先）：默认 jobs=4、speed=1.0、video_mode=protocol（跨课严格单课串行、遇顺序锁自动逐节解锁）；如遇到强人脸校验课程，传入 --video-mode auto（或修改 config.ini）启用按需弹浏览器过脸。
+
+三、目录结构
+chaoxing-helper\
+  cx.cmd                 唯一命令行与双击菜单入口
+  main.py                统一 CLI 与单课串行调度主程序
+  cli_menu.py            Plan B 极简交互式菜单
+  config.ini             运行配置（不含明文账密）
+  config_template.ini    配置模板
+  api\                   单一 Python 核心协议、题库、考试、滑块与直连模块
+  resource\              加密字体哈希映射表
+  runtime\               内置便携 Python 3.14 运行库（请勿删除）
+  tests\                 标准库 unittest 回归测试套件
+  cx-fast.cmd            可选原生加速入口（Rust Release，浏览器场景自动桥接）
+  native\                Rust 原生核心工程（target\release\cx-native.exe）

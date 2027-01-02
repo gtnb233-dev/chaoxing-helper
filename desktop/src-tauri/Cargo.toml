@@ -1,0 +1,20 @@
+[package]
+name = "chaoxing-desktop"
+version = "1.0.0"
+description = "Chaoxing Helper Obsidian Rust Desktop Console (Tauri v2 + cx-native)"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cx-native = { path = "../../native" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

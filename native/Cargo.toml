@@ -1,0 +1,43 @@
+[package]
+name = "cx-native"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-regression Rust native core for chaoxing-helper"
+
+[lib]
+name = "cx_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cx-native"
+path = "src/main.rs"
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+md-5 = "0.10"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls", "gzip", "deflate"] }
+scraper = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+unicode-width = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

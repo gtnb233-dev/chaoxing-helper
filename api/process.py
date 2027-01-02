@@ -116,6 +116,7 @@ def increase_learning_count_for_course(chaoxing, course, config):
         logger.info(f"课程 [{course['title']}] 章节学习次数增加完成")
     else:
         logger.error(f"课程 [{course['title']}] 章节学习次数增加失败")
+    return result.is_success()
 
 
 def pending_sign_activities(activities) -> list[dict]:

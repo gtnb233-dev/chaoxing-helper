@@ -7,10 +7,33 @@ dist/
 build/
 .venv/
 venv/
+.pytest_cache/
 
-# Runtime logs & local credentials
+# Portable runtime & release binaries
+runtime/
+*.exe
+*.zip
+*.msi
+
+# Runtime logs, local credentials & device profiles
+logs/
+profiles/
 *.log
 cookies.txt
+/config.ini
+bank/
+parity_fixtures/
+.agents/
+
+# Rust & Tauri / Frontend build outputs
+native/target/
+native/.cargo/
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+.vite/
+.turbo/
 
 # Exported course data & backups
 data/*.bak
@@ -22,3 +45,6 @@ data/*.todo.json
 .idea/
 .DS_Store
 Thumbs.db
+
+desktop/src-tauri/.cargo/
+

@@ -11,6 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
+from api.bank_store import resolve_bank_dir
 from api.exam import (
     ExamBank,
     cookies_from_session,
@@ -20,13 +21,15 @@ from api.exam import (
     parse_exam_list_html,
     parse_go_test_args,
     parse_preview_html,
+    parse_view_exam_args,
+    pick_captcha_target,
 )
 
 
 class ExamBankTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.bank = ExamBank(os.path.join(ROOT, "data", "exam_answers.json"))
+        cls.bank = ExamBank(os.path.join(resolve_bank_dir(), "exam_answers.json"))
 
     @staticmethod
     def _q(stem, qtype, options):
@@ -139,6 +142,31 @@ class ExamListParserTests(unittest.TestCase):
         self.assertEqual(args[7], "0")
         self.assertEqual(parse_go_test_args("not-a-call"), [])
 
+    def test_parse_go_test_args_tolerates_prefix_and_whitespace(self):
+        onclick = " return goTest( '270025338' , '11628981', '172302421', '2027-01-10 23:59', '589761255', 'true', 'enc123', '0' ) ; "
+        args = parse_go_test_args(onclick)
+        self.assertEqual(len(args), 8)
+        self.assertEqual(args[0], "270025338")
+        self.assertEqual(args[5], "true")
+        self.assertEqual(args[6], "enc123")
+
+    def test_parse_view_exam_answer_item(self):
+        html = """<div class="bottomList"><li>
+          <p class="overHidden2">形势与政策2026年秋</p>
+          <p class="status">已完成</p>
+          <div onclick="viewExamAnswer('11485674','172128809')">查看</div>
+        </li></div>"""
+        items = parse_exam_list_html(html)
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item["title"], "形势与政策2026年秋")
+        self.assertEqual(item["status"], "已完成")
+        self.assertTrue(item["view_answer"])
+        self.assertEqual(item["exam_id"], "11485674")
+        self.assertEqual(item["answer_id"], "172128809")
+        self.assertFalse(is_pending_exam(item))
+        self.assertEqual(parse_view_exam_args("viewExamAnswer('1','2')"), ["1", "2"])
+
     def test_parse_exam_list_html(self):
         items = parse_exam_list_html(self.HTML)
         self.assertEqual(len(items), 3)
@@ -157,10 +185,23 @@ class ExamListParserTests(unittest.TestCase):
     def test_is_pending_exam_rules(self):
         items = parse_exam_list_html(self.HTML)
         self.assertFalse(is_pending_exam(items[1]))  # 已完成
-        self.assertFalse(is_pending_exam(items[2]))  # 重考且 is_retest=true
+        # 重考且待做：is_pending 为 True，是否执行由 run_exams 的 allow_retake 决定
+        self.assertTrue(is_pending_exam(items[2]))
         self.assertTrue(is_pending_exam({"status": "未开始"}))
         self.assertTrue(is_pending_exam({"status": ""}))
         self.assertFalse(is_pending_exam({"status": "已批阅"}))
+        self.assertFalse(is_pending_exam({"status": "", "is_retest": "true"}))
+        self.assertTrue(is_pending_exam({"status": "待提交"}))
+        self.assertFalse(is_pending_exam({"status": "已过期"}))
+        self.assertTrue(is_pending_exam({"status": ""}))
+        self.assertFalse(is_pending_exam({"status": "", "view_answer": True}))
+
+    def test_pick_captcha_target_guards_large_edge_shift(self):
+        # NCC 峰值正确时，Canny 精修轻微偏移可以接受；偏移过大则回退 NCC 峰值
+        self.assertEqual(pick_captcha_target(112, 0.972, 105), 112)
+        self.assertEqual(pick_captcha_target(255, 0.973, 259), 259)
+        self.assertEqual(pick_captcha_target(170, 0.977, 173), 173)
+        self.assertEqual(pick_captcha_target(100, 0.99, None), 100)
 
 
 class PreviewParserTests(unittest.TestCase):

@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -73,6 +74,99 @@ class JobProcessorTestCase(unittest.TestCase):
         # 未知任务类型会走 ERROR 分支，不依赖网络。
         return {"jobs": [{"type": "unknown"}], "job_info": {}}
 
+    def test_empty_run_creates_no_threads(self):
+        processor, _ = self._make_processor(self._not_open_job_info())
+        processor.tasks.clear()
+        with patch("api.scheduler.ThreadPoolExecutor") as pool:
+            processor.run()
+            pool.assert_not_called()
+
+    def assert_pool_closed(self):
+        self.assertFalse([t.name for t in threading.enumerate() if t.name.startswith("chapter_")])
+
+    def test_repeated_runs_join_workers_and_reset_state(self):
+        processor, task = self._make_processor(self._error_job_info())
+        for _ in range(20):
+            self._run_with_timeout(processor)
+            self.assert_pool_closed()
+            self.assertEqual(processor.failed_tasks, [task])
+            self.assertEqual(task.tries, 3)
+
+    def test_parallel_workers_respect_limit_and_run_each_task_once(self):
+        processor, task = self._make_processor(self._error_job_info())
+        processor.worker_num = 3
+        processor.tasks = [main.ChapterTask(i, {"id": i}, task.course) for i in range(30)]
+        barrier = threading.Barrier(3, timeout=2)
+        seen = []
+
+        def attempt(cx, course, point, speed):
+            seen.append((point["id"], threading.get_ident()))
+            if point["id"] < 3:
+                barrier.wait()
+            return main.ChapterResult.SUCCESS
+
+        with patch.object(main, "process_chapter", attempt):
+            self._run_with_timeout(processor)
+        self.assertEqual(sorted(i for i, _ in seen), list(range(30)))
+        self.assertEqual(len({worker for _, worker in seen}), 3)
+        self.assert_pool_closed()
+
+    def test_worker_exception_wakes_delayed_retry(self):
+        processor, task = self._make_processor(self._error_job_info())
+        processor.worker_num = 2
+        processor.retry_interval = 60
+        processor.tasks.append(main.ChapterTask(1, {"title": "other"}, task.course))
+        retrying = threading.Event()
+
+        def attempt(cx, course, point, speed):
+            if point is task.point:
+                if task.tries:
+                    retrying.set()
+                return main.ChapterResult.ERROR
+            self.assertTrue(retrying.wait(1))
+            raise RuntimeError("stop waiting")
+
+        with patch.object(main, "process_chapter", attempt):
+            with self.assertRaisesRegex(RuntimeError, "stop waiting"):
+                self._run_with_timeout(processor, timeout=3)
+        self.assert_pool_closed()
+
+    def test_worker_error_propagates_without_hanging(self):
+        processor, _ = self._make_processor(self._error_job_info())
+        with patch.object(main, "process_chapter", side_effect=RuntimeError("worker failed")):
+            with self.assertRaisesRegex(RuntimeError, "worker failed"):
+                self._run_with_timeout(processor)
+        self.assert_pool_closed()
+
+    def test_retry_delay_is_interruptible(self):
+        processor, _ = self._make_processor(self._error_job_info(), max_tries=2)
+        processor.retry_interval = 60
+        self._run_with_timeout(processor, timeout=2)
+        self.assert_pool_closed()
+
+    def test_cancel_restores_formatter_and_joins_threads(self):
+        processor, _ = self._make_processor(self._error_job_info())
+        original = main.tqdm.format_sizeof
+        with patch("concurrent.futures.Future.result", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                main.run_processor(processor)
+        self.assert_pool_closed()
+        self.assertIs(main.tqdm.format_sizeof, original)
+
+    def test_invalid_settings_do_not_hang(self):
+        for bad in ({"jobs": -1}, {"jobs": 0}, {"jobs": True}, {"jobs": 1.5},
+                    {"retry_interval": -1}, {"retry_interval": float("nan")}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                main.JobProcessor(None, [], {"speed": 1, **bad})
+
+    def test_failure_does_not_skip_remaining_jobs(self):
+        jobs = [{"type": "first"}, {"type": "second"}]
+        processor, task = self._make_processor({"jobs": jobs, "job_info": {}}, max_tries=1)
+        with patch.object(main, "process_job", side_effect=[main.StudyResult.ERROR, main.StudyResult.SUCCESS]) as run:
+            self._run_with_timeout(processor)
+        self.assertEqual([c.args[2] for c in run.call_args_list], jobs)
+        self.assertEqual(processor.failed_tasks, [task])
+
     def test_not_open_does_not_retry_forever(self):
         processor, _ = self._make_processor(self._not_open_job_info(), max_tries=3)
         self._run_with_timeout(processor)
@@ -86,14 +180,12 @@ class JobProcessorTestCase(unittest.TestCase):
         processor, task = self._make_processor(self._not_open_job_info(), max_tries=3)
         self._run_with_timeout(processor)
         self.assertEqual(task.tries, 3)
-        self.assertTrue(processor.task_queue.empty())
-        self.assertTrue(processor.retry_queue.empty())
-        self.assertEqual(processor.task_queue.unfinished_tasks, 0)
 
-    def test_not_open_queue_joins_normally(self):
+    def test_not_open_releases_pool(self):
         for _ in range(3):
             processor, _ = self._make_processor(self._not_open_job_info(), max_tries=3)
             self._run_with_timeout(processor)
+            self.assert_pool_closed()
 
     def test_not_open_continue_skips_without_retry(self):
         processor, task = self._make_processor(
@@ -101,7 +193,6 @@ class JobProcessorTestCase(unittest.TestCase):
         )
         self._run_with_timeout(processor)
         self.assertEqual(task.tries, 0)
-        self.assertTrue(processor.retry_queue.empty())
 
     def test_error_retry_behavior_unchanged(self):
         processor, task = self._make_processor(self._error_job_info(), max_tries=3)
@@ -126,7 +217,6 @@ class JobProcessorTestCase(unittest.TestCase):
         processor.max_tries = 3
         self._run_with_timeout(processor)
         self.assertEqual(task.tries, 0)
-        self.assertTrue(processor.retry_queue.empty())
 
     def test_has_finished_but_jobs_exist_still_processed(self):
         """has_finished=True 但仍有未完成任务时，必须继续处理而非跳过（防止假完成）."""

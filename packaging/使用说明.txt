@@ -1,0 +1,27 @@
+超星学习控制台 · Graphite 完整便携/安装版 v1.0.3（Windows x64）
+
+【便携 ZIP 使用说明】
+1. 将整个压缩包完整解压到任意可写目录（支持中文、空格与括号路径）。
+2. 双击 Start.cmd 启动桌面端；已安装 WebView2 的电脑也可直接双击 ChaoxingDesktop-Graphite-Full.exe。
+3. 请保持目录内 ChaoxingDesktop-Graphite-Full.exe、config.ini、main.py、api、resource、runtime、bank 在同一目录下，不要单独拷走 EXE。
+4. 如需使用命令行菜单，可直接双击或运行同目录下的 cx.cmd。
+
+【Windows 安装包使用说明】
+1. 运行 ChaoxingDesktop-Graphite-Full-Setup-r3-x64.exe，默认安装到当前用户目录，无需管理员权限，且不会覆盖已有目录。
+2. 如目标电脑未安装 Microsoft Edge WebView2 运行时，安装程序会自动执行内置的微软官方 x64 离线安装程序。
+3. 卸载时会自动清理程序与运行环境，完整保留您的 config.ini、bank 题库目录、profiles 档案目录与 logs 日志目录。
+
+【完整功能与跨电脑运行】
+- 保留 Graphite 纯平无边框桌面 UI 与全部 14 项桌面端接口，完整集成题库防覆盖保护、坏库防破坏、跨进程锁保护、99.9% 进度截断对齐与账号切换状态隔离修复。
+- 完整内置便携 Python 3.14 浏览器桥接层（含 Playwright、OpenCV、ddddocr、onnxruntime、fontTools 等全套依赖），支持：
+  1. 自动学习（纯协议直报、自动回退、有头浏览器、静默浏览器，遇人脸抓拍自动切浏览器层接续）
+  2. 学完自动衔接 Plan A 在线考试
+  3. 在线考试（待做考试、单科重考、续考交卷、低覆盖自动暂停护栏）
+  4. 历史考卷与测验收割入库、本地题库离线检索/合并/CSV 与 JSON 导出
+  5. FlClash Fake-IP 检测与物理网卡 + AliDNS DoH 直连诊断
+- 换一台 Windows 10/11 x64 电脑无需安装 Python、Node 或启动开发服务器；浏览器桥接自动优先调用系统内置 Microsoft Edge 或 Chrome。
+
+【账号与题库说明】
+- 本分发包采用干净配置模板，不包含任何个人账号、密码、Cookie、设备档案或历史日志。
+- 首次使用请在左侧「凭据与直连」保存学习通账号密码，凭据经 Windows 凭据管理器加密托管于独立命名空间（ChaoxingHelper:graphite-full），项目目录零明文。
+- 同目录 bank 文件夹内置 3 份离线题库副本（answers.json、exam_answers.json、quiz_answers.json），换电脑开箱即用。

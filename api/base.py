@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-import functools
 import random
 import secrets
 import re
@@ -9,20 +8,19 @@ from difflib import SequenceMatcher
 from enum import Enum, IntEnum
 from hashlib import md5
 from typing import Optional, Literal
-from typing_extensions import Self
 
 import requests
 from loguru import logger
 from requests import RequestException
-from requests.adapters import HTTPAdapter
 from tenacity import retry, stop_after_attempt, wait_fixed, retry_if_exception
 from tqdm import tqdm
 
-from api.answer import Tiku, TikuManual
-from api.answer_check import cut
+from api.answer import Tiku, cut
 from api.cipher import AESCipher
 from api.config import GlobalConst as gc
-from api.cookies import save_cookies, use_cookies
+from api.exceptions import BrowserStudyStopped
+from api.scheduler import TaskCancelled, wait_or_cancel
+from api.cookies import SessionManager, use_cookies
 from api.decode import (
     decode_course_list,
     decode_course_point,
@@ -34,58 +32,6 @@ from api.decode import (
 
 def get_timestamp():
     return str(int(time.time() * 1000))
-
-
-class SessionManager:
-    _instance = None
-    _login_lock = threading.Lock()
-
-    def __new__(cls, *args, **kwargs):
-        if cls._instance is None:
-            cls._instance = super().__new__(cls)
-        return cls._instance
-
-    def __init__(self):
-        self._session = requests.Session()
-        self._session.mount("https://", HTTPAdapter(max_retries=10))
-        self._session.mount("http://", HTTPAdapter(max_retries=10))
-        self._session.request = functools.partial(self._session.request, timeout=5)
-        # For debug purposes
-        # self._session.verify=False
-        self._session.headers.clear()
-        self._session.headers.update(gc.HEADERS)
-        self._session.cookies.update(use_cookies())
-
-    @classmethod
-    def get_instance(cls) -> Self:
-        return cls()
-
-    @classmethod
-    def get_session(cls) -> requests.Session:
-        instance = cls.get_instance()
-        return instance._session
-
-    @classmethod
-    def update_cookies(cls):
-        cls.get_instance()._session.cookies.update(use_cookies())
-
-    @classmethod
-    def relogin_if_needed(cls, chaoxing_instance) -> bool:
-        with cls._login_lock:
-            # 检查 cookie 会话是否仍然无效
-            if chaoxing_instance._validate_cookie_session():
-                return True
-
-            logger.info("Cookie session invalid, attempting thread-safe relogin...")
-            if chaoxing_instance.account and chaoxing_instance.account.username and chaoxing_instance.account.password:
-                login_result = chaoxing_instance.login(login_with_cookies=False)
-                if login_result.get("status"):
-                    cls.update_cookies()
-                    logger.info("Thread-safe relogin succeeded")
-                    return True
-                else:
-                    logger.warning(f"Thread-safe relogin failed: {login_result.get('msg')}")
-            return False
 
 
 class Account:
@@ -113,7 +59,7 @@ class RateLimiter:
             call_wait = base_wait + extra_wait
             self.last_call = now + call_wait
 
-        time.sleep(call_wait)
+        wait_or_cancel(call_wait)
 
 
 class StudyResult(Enum):
@@ -148,6 +94,11 @@ def multi_cut(answer: str, origin_html_content="", logger=logger):
     """
     将多选题答案字符串按特定字符进行切割, 并返回切割后的答案列表
     """
+    # 若答案明确使用 | 分隔（如本地考试题库多选选项原文），优先按 | 切分，防止选项内含逗号被错切
+    if isinstance(answer, str) and "|" in answer:
+        parts = [p.strip() for p in answer.split("|") if p.strip()]
+        if len(parts) >= 2:
+            return parts
     res = cut(answer)
     if res is None:
         logger.warning(
@@ -179,6 +130,17 @@ def normalize_text(text: str) -> str:
         '⻔': '门',
         '⻋': '车',
         '⻢': '马',
+        '⻘': '青',
+        '⻆': '角',
+        '⻣': '骨',
+        '⻉': '贝',
+        '⻝': '食',
+        '⻓': '长',
+        '⻅': '见',
+        '⻚': '页',
+        '⻜': '飞',
+        '⻥': '鱼',
+        '⻦': '鸟',
     })
     normalized = text.translate(char_map)
     normalized = re.sub(r'^[A-Za-z]\s*[.、:：)?）]?\s*', '', normalized)
@@ -307,14 +269,22 @@ def _parse_work_record_list(html_text: str) -> list[tuple[int, float]]:
 
 def _parse_work_record_detail(html_text: str) -> list[dict]:
     """
-    解析章节检测单次作答详情页面（/work/record-detail）。
+    解析章节检测单次作答详情页面（/work/record-detail 及 selectWorkQuestionYiPiYue）。
 
     Args:
-        html_text: record-detail 页面 HTML
+        html_text: record-detail / 已批阅作业页面 HTML
 
     Returns:
-        每题信息列表：{id, title, type_label, my_answer, correct_answer}
+        每题信息列表：{id, title, type_label, my_answer, correct_answer, parse_ok}
     """
+    font_decoder = None
+    if 'cxSecretStyle' in html_text:
+        try:
+            from api.font_decoder import FontDecoder
+            font_decoder = FontDecoder(html_text)
+        except Exception:
+            font_decoder = None
+
     questions = []
     for qm in re.finditer(r'<div class="TiMu[^"]*singleQuesId" data="(\d+)"[^>]*>(.*?)(?=<div class="TiMu|$)', html_text, re.S):
         qid = qm.group(1)
@@ -328,6 +298,11 @@ def _parse_work_record_detail(html_text: str) -> list[dict]:
         else:
             type_label = ""
             title = ""
+        if font_decoder is not None and title:
+            try:
+                title = font_decoder.decode(title)
+            except Exception:
+                pass
         title = re.sub(r'\s+', ' ', title).strip()
 
         # 我的答案/正确答案: 多模式匹配, 兼容属性顺序变化与额外 class 的页面变体
@@ -346,6 +321,10 @@ def _parse_work_record_detail(html_text: str) -> list[dict]:
 
         my_raw = _extract_answer('我的答案')
         correct_raw = _extract_answer('正确答案')
+
+        # 已批阅页若不展示“正确答案”栏，但系统明确标绿勾 marking_dui，则“我的答案”即为官方确认的正确答案
+        if correct_raw is None and my_raw and 'marking_dui' in qb:
+            correct_raw = my_raw
 
         questions.append({
             "id": qid,
@@ -380,6 +359,11 @@ def normalize_answer_text(ans) -> str:
     return s
 
 
+def _require_ok(response, operation):
+    if response.status_code != 200:
+        raise RequestException(f"{operation}失败 (HTTP {response.status_code})")
+
+
 class Chaoxing:
     def __init__(self, account: Account = None, tiku: Tiku = None, **kwargs):
         self.account = account
@@ -389,27 +373,25 @@ class Chaoxing:
         self.rollback_times = 0
         self.rate_limiter = RateLimiter(0.5)  # 其他接口速率限制比较松
         self.video_log_limiter = RateLimiter(2)  # 上报进度极其容易卡验证码，限制2s一次
+        self._special_read_done: set[tuple[str, str, str]] = set()
+        self._special_read_lock = threading.Lock()
+        self._ocr_lock = threading.Lock()
+        self._course_enc_cache: dict[tuple[str, str], str] = {}
 
     def login(self, login_with_cookies=False):
+        SessionManager.replace({})
         if login_with_cookies:
-            logger.info("Logging in with cookies")
-            SessionManager.update_cookies()
-            logger.debug(f"Logged in with cookies: {SessionManager.get_instance()._session.cookies}")
-            if not self._validate_cookie_session():
-                logger.warning("Cookie 登录校验失败，尝试使用账号密码重新登录")
-                if self.account and self.account.username and self.account.password:
-                    return self.login(login_with_cookies=False)
-                return {"status": False, "msg": "cookies 已失效，请更新 cookies 或提供账号密码"}
-            logger.info("登录成功...")
-            try:
-                realname = self.get_name()
-                if realname:
-                    logger.info(f"当前登录用户: {realname}")
-            except Exception as e:
-                logger.debug(f"获取当前登录用户名失败: {e}")
-            return {"status": True, "msg": "登录成功"}
+            cookies = use_cookies()
+            if cookies:
+                SessionManager.replace(cookies)
+                if self._validate_cookie_session():
+                    logger.info("登录成功")
+                    return {"status": True, "msg": "登录成功"}
+                SessionManager.replace({})
+            if not self.account or not self.account.username or not self.account.password:
+                return {"status": False, "msg": "未找到有效的 Cookie，请重新登录。"}
+            logger.warning("文件登录失效，尝试使用本次提供的账号。")
 
-        _session = requests.Session()
         _url = "https://passport2.chaoxing.com/fanyalogin"
         _data = {
             "fid": "-1",
@@ -422,21 +404,21 @@ class Chaoxing:
             "doubleFactorLogin": 0,
             "independentId": 0,
         }
-        logger.trace("正在尝试登录...")
-        resp = _session.post(_url, headers=gc.HEADERS, data=_data)
-        if resp and resp.json()["status"] == True:
-            save_cookies(_session)
-            SessionManager.update_cookies()
-            logger.info("登录成功...")
-            try:
-                realname = self.get_name()
-                if realname:
-                    logger.info(f"当前登录用户: {realname}")
-            except Exception as e:
-                logger.debug(f"获取当前登录用户名失败: {e}")
-            return {"status": True, "msg": "登录成功"}
-        else:
-            return {"status": False, "msg": str(resp.json()["msg2"])}
+        try:
+            with SessionManager.new_ephemeral_session() as session:
+                resp = session.post(_url, headers=SessionManager.get_active_headers(), data=_data, timeout=20)
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict) or payload.get("status") not in (True, 1):
+                    return {"status": False, "msg": "登录失败，请检查账号、密码或验证状态。"}
+                if not session.cookies:
+                    return {"status": False, "msg": "未收到有效的登录状态，请重新登录。"}
+                SessionManager.replace(session.cookies)
+        except (RequestException, ValueError) as exc:
+            logger.warning("登录请求失败 ({})", type(exc).__name__)
+            return {"status": False, "msg": "登录服务未正常响应，请检查网络或稍后重试。"}
+        logger.info("登录成功")
+        return {"status": True, "msg": "登录成功"}
 
     @staticmethod
     def get_name() -> str:
@@ -451,23 +433,40 @@ class Chaoxing:
             logger.debug(f"获取用户名失败: {e}")
         return ""
 
+    @staticmethod
+    def _get_cookie_safe(cookies, name: str, default=None):
+        """安全读取 Cookie，避免多子域同名 Cookie 触发 RequestsCookieJar CookieConflictError。"""
+        try:
+            return cookies.get(name, default)
+        except Exception:
+            best = None
+            for c in cookies:
+                if getattr(c, "name", None) != name:
+                    continue
+                val = getattr(c, "value", None)
+                if val is None:
+                    continue
+                if getattr(c, "domain", "") == ".chaoxing.com":
+                    return val
+                if best is None:
+                    best = val
+            return best if best is not None else default
+
     def _validate_cookie_session(self) -> bool:
-        session = SessionManager.get_instance()._session
-        if not session.cookies.get("_uid"):
+        session = SessionManager.get_session()
+        if not self._get_cookie_safe(session.cookies, "_uid"):
             return False
 
-        test_session = requests.Session()
-        test_session.headers.update(gc.HEADERS)
-        test_session.cookies.update(session.cookies.get_dict())
-
         try:
-            resp = test_session.post(
-                "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata",
-                data={"courseType": 1, "courseFolderId": 0, "query": "", "superstarClass": 0},
-                timeout=8,
-            )
+            with SessionManager.new_ephemeral_session() as test_session:
+                test_session.cookies.update(session.cookies)
+                resp = test_session.post(
+                    "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/courselistdata",
+                    data={"courseType": 1, "courseFolderId": 0, "query": "", "superstarClass": 0},
+                    timeout=8,
+                )
         except RequestException as exc:
-            logger.debug("Cookie validation request failed: {}", exc)
+            logger.debug("Cookie 校验请求失败 ({})", type(exc).__name__)
             return False
 
         if resp.status_code != 200:
@@ -480,14 +479,16 @@ class Chaoxing:
 
     def get_fid(self):
         _session = SessionManager.get_session()
-        return _session.cookies.get("fid", 1024)
+        return self._get_cookie_safe(_session.cookies, "fid", 1024)
 
     def get_uid(self):
         s = SessionManager.get_session()
-        if "_uid" in s.cookies:
-            return s.cookies["_uid"]
-        if "UID" in s.cookies:
-            return s.cookies["UID"]
+        val = self._get_cookie_safe(s.cookies, "_uid")
+        if val is not None:
+            return val
+        val = self._get_cookie_safe(s.cookies, "UID")
+        if val is not None:
+            return val
         raise ValueError("Cannot get uid !")
 
     def get_course_list(self):
@@ -501,24 +502,34 @@ class Chaoxing:
         _headers = {
             "Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction?moocDomain=https://mooc1-1.chaoxing.com/mooc-ans",
         }
-        _resp = _session.post(_url, headers=_headers, data=_data)
-        # logger.trace(f"原始课程列表内容:\n{_resp.text}")
-        logger.info("课程列表读取完毕...")
-        course_list = decode_course_list(_resp.text)
+        try:
+            _resp = _session.post(_url, headers=_headers, data=_data)
+            _require_ok(_resp, "读取课程列表")
+            logger.info("课程列表读取完毕...")
+            course_list = decode_course_list(_resp.text)
 
-        _interaction_url = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"
-        _interaction_resp = _session.get(_interaction_url)
-        course_folder = decode_course_folder(_interaction_resp.text)
-        for folder in course_folder:
-            _data = {
-                "courseType": 1,
-                "courseFolderId": folder["id"],
-                "query": "",
-                "superstarClass": 0,
-            }
-            _resp = _session.post(_url, data=_data)
-            course_list += decode_course_list(_resp.text)
-        return course_list
+            _interaction_url = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"
+            _interaction_resp = _session.get(_interaction_url)
+            _require_ok(_interaction_resp, "读取课程目录")
+            course_folder = decode_course_folder(_interaction_resp.text)
+            for folder in course_folder:
+                _data = {
+                    "courseType": 1,
+                    "courseFolderId": folder["id"],
+                    "query": "",
+                    "superstarClass": 0,
+                }
+                _resp = _session.post(_url, data=_data)
+                _require_ok(_resp, "读取文件夹课程")
+                course_list += decode_course_list(_resp.text)
+            return course_list
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            logger.warning("mooc2-ans 课程列表网络不可达 ({})，自动降级至 mooc1 容灾接口", type(exc).__name__)
+            _fallback_url = "https://mooc1.chaoxing.com/mooc-ans/visit/courselistdata"
+            _resp = _session.post(_fallback_url, data=_data)
+            _require_ok(_resp, "读取课程列表(mooc1容灾)")
+            logger.info("课程列表读取完毕(mooc1容灾)...")
+            return decode_course_list(_resp.text)
 
     def get_platform_job_progress(self, courses: list[dict]) -> dict:
         """读取平台首页卡片使用的真实任务点进度（stu-job-info）。
@@ -555,13 +566,11 @@ class Chaoxing:
         resp = s.get(url, params=params, allow_redirects=False)
         if resp.status_code != 200:
             logger.error("Failed to get activity list, return code: " + str(resp.status_code))
-            logger.debug("Request url: " + resp.url)
             return []
 
         data = resp.json()
         if data["result"] != 1:
             logger.error("Unknown status: {} {}", data["result"], data["errorMsg"])
-            logger.debug("Request url: " + resp.url)
             return []
 
         return data["data"]["activeList"]
@@ -582,9 +591,8 @@ class Chaoxing:
         }
         resp = s.get('https://mobilelearn.chaoxing.com/newsign/preSign', params=params)
         resp_txt = resp.text
-        logger.debug("Request url" + resp.url)
         if resp.status_code != 200:
-            logger.error("Failed to get sign in, return code: " + str(resp.status_code) + "message: " + resp_txt)
+            logger.error("Failed to get sign in, return code: " + str(resp.status_code))
 
         return resp_txt
 
@@ -609,7 +617,7 @@ class Chaoxing:
 
         resp_txt = resp.text
         if resp.status_code != 200:
-            logger.error("Failed to get sign in, return code: " + str(resp.status_code) + "message: " + resp_txt)
+            logger.error("Failed to get sign in, return code: " + str(resp.status_code))
 
         if type_ != SignType.LOCATION:
             return resp_txt
@@ -623,17 +631,41 @@ class Chaoxing:
     def get_course_point(self, _courseid, _clazzid, _cpi):
         _session = SessionManager.get_session()
         _url = f"https://mooc2-ans.chaoxing.com/mooc2-ans/mycourse/studentcourse?courseid={_courseid}&clazzid={_clazzid}&cpi={_cpi}&ut=s"
-        logger.trace("URL: " + _url)
         logger.trace("开始读取课程所有章节...")
-        _resp = _session.get(_url)
-
-        logger.trace(f"原始章节列表内容:\n{_resp.text}")
-        logger.info("课程章节读取成功...")
-        return decode_course_point(_resp.text)
+        try:
+            _resp = _session.get(_url)
+            _require_ok(_resp, "读取课程章节")
+            logger.info("课程章节读取成功...")
+            res = decode_course_point(_resp.text)
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            logger.warning("mooc2-ans 章节目录网络不可达 ({})，自动降级至 mooc1 studentstudycourselist", type(exc).__name__)
+            _fb_url = (
+                f"https://mooc1.chaoxing.com/mooc-ans/mycourse/studentstudycourselist"
+                f"?courseId={_courseid}&clazzid={_clazzid}&cpi={_cpi}&mooc2=1"
+            )
+            _resp = _session.get(_fb_url)
+            _require_ok(_resp, "读取课程章节(mooc1容灾)")
+            logger.info("课程章节读取成功(mooc1容灾)...")
+            res = decode_course_point(_resp.text)
+        course_enc = str(res.get("enc") or "").strip() if isinstance(res, dict) else ""
+        if course_enc:
+            cache = getattr(self, "_course_enc_cache", None)
+            if isinstance(cache, dict):
+                cache[(str(_courseid), str(_clazzid))] = course_enc
+        return res
 
     def get_job_list(self, course: dict, point: dict) -> tuple[list[dict], dict]:
         _session = SessionManager.get_session()
         self.rate_limiter.limit_rate()
+        # 进入章节前先模拟真实页面访问，补齐 setlog 学习计数与首次 monitor 心跳（失败不阻断读取任务点）
+        prefetched_study_html = None
+        try:
+            prefetched_study_html = self._access_chapter_for_count(course, point)
+            if prefetched_study_html:
+                self._extract_and_send_setlog(prefetched_study_html)
+                self._send_monitor_heartbeat(course, point)
+        except Exception as exc:
+            logger.debug("前置章节访问打点跳过: {}", type(exc).__name__)
         job_list = []
         job_info = {}
         cards_params = {
@@ -646,17 +678,15 @@ class Chaoxing:
             "mooc2": 1
         }
 
-        # 学习界面任务卡片数, 很少有3个的, 但是对于章节解锁任务点少一个都不行, 可以从API /mooc-ans/mycourse/studentstudyAjax获取值, 或者干脆直接加, 但二者都会造成额外的请求
+        # 读取章节卡片；连续多页不含 mArg 且无任务点时提前终止，避免机械盲扫 num=0..6
+        empty_streak = 0
         for _possible_num in "0123456":
 
             logger.trace("开始读取章节所有任务点...")
 
             cards_params.update({"num": _possible_num})
             _resp = _session.get("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards", params=cards_params)
-            if _resp.status_code != 200:
-                logger.error(f"未知错误: {_resp.status_code} 正在跳过")
-                logger.error(_resp.text)
-                return [], {}
+            _require_ok(_resp, "读取章节卡片")
 
             _job_list, _job_info = decode_course_card(_resp.text)
             if _job_info.get("notOpen", False):
@@ -664,13 +694,23 @@ class Chaoxing:
                 logger.info("该章节未开放")
                 return [], _job_info
 
+            card_id = str(_job_info.get("cardid") or "")
+            for item in _job_list:
+                if isinstance(item, dict):
+                    item.setdefault("_card_num", int(_possible_num))
+                    item.setdefault("_card_id", card_id)
             job_list += _job_list
             job_info.update(_job_info)
+            if not _job_list and "mArg" not in (_resp.text or ""):
+                empty_streak += 1
+                if int(_possible_num) >= 2 and empty_streak >= 2:
+                    break
+            else:
+                empty_streak = 0
 
-        if not job_list:
-            self.study_emptypage(course, point)
+        if not job_list and not prefetched_study_html and self.study_emptypage(course, point).is_failure():
+            raise RequestException("空页面任务失败")
 
-        logger.trace(f"原始任务点列表内容:\n{_resp.text}")
         logger.info("章节任务点读取成功...")
 
         return job_list, job_info
@@ -741,34 +781,56 @@ class Chaoxing:
         def perform_request(rt_val):
             params.update({"rt": rt_val, "_t": get_timestamp()})
             res = _session.get(_url, params=params, headers=headers)
-            if res.status_code == 403 or '验证码' in res.text or 'validate' in res.text:
+            body_text = res.text or ""
+            need_captcha = (
+                res.status_code == 403
+                or '验证码' in body_text
+                or 'processVerify' in body_text
+            )
+            if need_captcha:
                 logger.warning("检测到验证码拦截，正在尝试自动通过验证码...")
                 try:
-                    from api.captcha import CxCaptcha
+                    from api.captcha import CxCaptcha, ocr_init
                     cookies_str = "; ".join([f"{k}={v}" for k, v in _session.cookies.items()])
-                    ua = headers.get("User-Agent", gc.HEADERS.get("User-Agent"))
-                    ocr_inst = getattr(self, '_ocr', None)
-                    if ocr_inst is None:
-                        from api.captcha import ocr_init
-                        ocr_inst = ocr_init()
-                        if ocr_inst:
-                            self._ocr = ocr_inst
-                    captcha_solver = CxCaptcha(user_agent=ua, cookies=cookies_str, ocr=ocr_inst)
-                    solved = False
-                    for attempt in range(3):
-                        logger.info(f"第 {attempt + 1} 次尝试通关验证码...")
-                        if captcha_solver.try_pass():
-                            logger.success("验证码通关成功！")
-                            solved = True
-                            break
-                        else:
-                            logger.warning("验证码验证失败，正在重试...")
-                            time.sleep(2)
-                    if solved:
-                        _session.cookies.update(captcha_solver.s.cookies)
-                        res = _session.get(_url, params=params, headers=headers)
+                    ua = (
+                        headers.get("User-Agent")
+                        or _session.headers.get("User-Agent")
+                        or SessionManager.get_active_headers().get("User-Agent")
+                    )
+                    ocr_lock = getattr(self, "_ocr_lock", None)
+                    if ocr_lock is not None:
+                        with ocr_lock:
+                            ocr_inst = getattr(self, '_ocr', None)
+                            if ocr_inst is None:
+                                ocr_inst = ocr_init()
+                                self._ocr = ocr_inst if ocr_inst is not None else False
                     else:
-                        logger.error("多次验证码通关失败，可能需要手动干预。")
+                        ocr_inst = getattr(self, '_ocr', None)
+                        if ocr_inst is None:
+                            ocr_inst = ocr_init()
+                            self._ocr = ocr_inst if ocr_inst is not None else False
+                    if ocr_inst is False:
+                        ocr_inst = None
+                    with CxCaptcha(user_agent=ua, cookies=cookies_str, ocr=ocr_inst) as captcha_solver:
+                        solved = False
+                        for attempt in range(3):
+                            logger.info(f"第 {attempt + 1} 次尝试通关验证码...")
+                            if captcha_solver.try_pass():
+                                logger.success("验证码通关成功！")
+                                solved = True
+                                break
+                            else:
+                                logger.warning("验证码验证失败，正在重试...")
+                                wait_or_cancel(2)
+                        if solved:
+                            merged_cookies = requests.cookies.RequestsCookieJar()
+                            merged_cookies.update(_session.cookies)
+                            merged_cookies.update(captcha_solver.s.cookies)
+                            SessionManager.replace(merged_cookies)
+                            _session.cookies.update(captcha_solver.s.cookies)
+                            res = _session.get(_url, params=params, headers=headers)
+                        else:
+                            logger.error("多次验证码通关失败，可能需要手动干预。")
                 except Exception as e:
                     logger.error(f"验证码通关逻辑异常: {e}")
             return res
@@ -781,6 +843,17 @@ class Chaoxing:
                 rt = "0.9" if rt_char == "d" else "1"
                 logger.trace(f"Got rt from otherinfo: {rt}")
 
+        def _extract_passed(response_obj) -> tuple[bool, int]:
+            try:
+                payload = response_obj.json()
+            except ValueError:
+                logger.warning("进度接口返回非 JSON 响应（可能触发风控页或登录失效）")
+                return False, 502
+            if not isinstance(payload, dict) or "isPassed" not in payload:
+                logger.warning("进度接口 JSON 缺少 isPassed 字段")
+                return False, 502
+            return bool(payload["isPassed"]), 200
+
         if rt:
             logger.trace(f"Got rt: {rt}")
             _job['rt'] = rt
@@ -790,37 +863,22 @@ class Chaoxing:
             for rt in [0.9, 1]:
                 resp = perform_request(rt)
                 if resp.status_code == 200:
-                    logger.trace(resp.text)
-                    return resp.json()["isPassed"], 200
+                    return _extract_passed(resp)
                 elif resp.status_code == 403:
                     logger.warning("出现403报错, 正常尝试切换rt")
                 else:
-                    logger.warning("未知错误 jobid={}, status_code={}, 摘要:\n{}",
-                                   _job.get("jobid"),
-                                   resp.status_code,
-                                   resp.text[:200])
+                    logger.warning("任务请求异常，状态码 {}", resp.status_code)
                     break
 
         if resp.status_code == 200:
-            logger.trace(resp.text)
-            return resp.json()["isPassed"], 200
+            return _extract_passed(resp)
 
         elif resp.status_code == 403:
-            logger.debug(
-                "视频进度上报返回403, jobid={}, 摘要={}",
-                _job.get("jobid"),
-                resp.text[:200],
-            )
-
             # 若出现两个rt参数都返回403的情况, 则跳过当前任务
             logger.error("出现403报错, 尝试修复无效, 正在跳过当前任务点...")
-            logger.error("请求url: {}", resp.url)
-            logger.error("请求头: {}", dict(_session.headers) | headers)
             return False, 403
 
         logger.error(f"未知错误: {resp.status_code}")
-        logger.error("请求url:", resp.url)
-        logger.error("请求头：", dict(_session.headers) | headers)
         return False, resp.status_code
 
     def _refresh_video_status(self, session: requests.Session, job: dict, _type: Literal["Video", "Audio"]) \
@@ -838,8 +896,7 @@ class Chaoxing:
             return None
 
         if resp.status_code != 200:
-            logger.debug("刷新视频状态返回码异常: {}" % resp.status_code)
-            logger.debug(resp.text)
+            logger.debug("刷新视频状态返回码异常: {}", resp.status_code)
             return None
 
         try:
@@ -853,8 +910,8 @@ class Chaoxing:
 
         return None
 
-    def _recover_after_forbidden(self, session: requests.Session, job: dict, _type: Literal["Video", "Audio"]):
-        SessionManager.update_cookies()
+    def _recover_after_forbidden(self, job: dict, _type: Literal["Video", "Audio"]):
+        session = SessionManager.get_session()
         refreshed = self._refresh_video_status(session, job, _type)
         if refreshed:
             return refreshed
@@ -880,10 +937,19 @@ class Chaoxing:
 
         headers = gc.VIDEO_HEADERS if _type == "Video" else gc.AUDIO_HEADERS
         _info_url = f"https://mooc1.chaoxing.com/ananas/status/{_job['objectid']}?k={self.get_fid()}&flag=normal"
-        _video_info = _session.get(_info_url, headers=headers).json()
+        try:
+            _info_resp = _session.get(_info_url, headers=headers)
+            status_code = getattr(_info_resp, "status_code", 200)
+            if isinstance(status_code, int) and status_code != 200:
+                logger.error("获取视频状态失败: HTTP {}", status_code)
+                return StudyResult.ERROR
+            _video_info = _info_resp.json()
+        except (RequestException, ValueError) as exc:
+            logger.error("获取或解析视频状态失败: {}", type(exc).__name__)
+            return StudyResult.ERROR
 
-        if _video_info["status"] != "success":
-            logger.error(f"Unknown status: {_video_info['status']}")
+        if not isinstance(_video_info, dict) or _video_info.get("status") != "success":
+            logger.error(f"Unknown status: {_video_info.get('status') if isinstance(_video_info, dict) else type(_video_info).__name__}")
             return StudyResult.ERROR
 
         _dtoken = _video_info["dtoken"]
@@ -896,18 +962,178 @@ class Chaoxing:
 
         duration = int(_video_info["duration"])
         play_time = int(_job["playTime"]) // 1000
-        last_log_time = 0
-        last_iter = time.time()
-        wait_time = int(random.uniform(30, 90))
 
-        logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s")
+        # 严格服从学校下发的禁倍速标记（schooldoublespeed == 0）
+        school_ds = _job_info.get("schooldoublespeed")
+        if school_ds is not None and str(school_ds).strip() == "0" and float(_speed) > 1.0:
+            logger.warning("学校禁止倍速播放 (schooldoublespeed=0)，自动锁定为 1.0 倍速: {}", _job.get("name"))
+            _speed = 1.0
 
-        # 视频弹题: 先拉取并作答, 播放到弹题时间点后再复核一次
+        # 按需人脸唤醒策略：
+        # 1. 平时全走纯命令行协议；
+        # 2. 仅开启起播人脸（startCapture / chapterCapture 且无播中随机抓拍）时，临时唤起浏览器让用户手动过脸后立即关闭并切回命令行；
+        # 3. 开启播中随机抓拍（playingCapture / silentFaceCapture）或显式指定 video_mode=browser 时，由浏览器播完该小节防清零。
+        video_mode = str(self.kwargs.get("video_mode", "protocol") or "protocol").strip().lower()
+        need_playing_face = any(
+            str(_job_info.get(flag, "")).strip() == "1"
+            for flag in ("playingCapture", "silentFaceCapture")
+        )
+        need_start_face = any(
+            str(_job_info.get(flag, "")).strip() == "1"
+            for flag in ("startCapture", "chapterCapture")
+        )
+        course_enc = ""
+        cache = getattr(self, "_course_enc_cache", None)
+        if isinstance(cache, dict):
+            course_enc = str(
+                cache.get((str(_course.get("courseId") or ""), str(_course.get("clazzId") or ""))) or ""
+            )
+        browser_ch = str(self.kwargs.get("browser_channel", "msedge") or "msedge")
+        face_auto = bool(self.kwargs.get("face_auto_capture", False))
+        browser_headless = bool(self.kwargs.get("browser_headless", True))
+        if video_mode == "browser_silent":
+            browser_headless = True
+
+        if _type == "Video" and (video_mode in ("browser", "browser_silent") or (video_mode == "auto" and need_playing_face)):
+            ok = False
+            browser_exc: Optional[Exception] = None
+            browser_state = {}
+            try:
+                from api.browser_video import study_video_in_browser
+                logger.info(
+                    "使用{}播放本小节 (video_mode={}, playing_face={}): {}",
+                    "静默后台浏览器" if browser_headless else "前台浏览器",
+                    video_mode, need_playing_face, _job.get("name"),
+                )
+                ok = study_video_in_browser(
+                    self,
+                    _session,
+                    _course,
+                    _job,
+                    _job_info,
+                    course_enc=course_enc,
+                    browser_channel=browser_ch,
+                    headless=browser_headless,
+                    face_auto_capture=face_auto,
+                    estimated_duration=duration,
+                    auto_switch_headful_on_face=(video_mode != "browser_silent"),
+                    out_state=browser_state,
+                )
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                browser_exc = exc
+            if ok:
+                return StudyResult.SUCCESS
+            if video_mode in ("browser", "browser_silent"):
+                if browser_exc is not None:
+                    raise BrowserStudyStopped(f"浏览器操作异常（{type(browser_exc).__name__}），已停止本轮任务") from browser_exc
+                raise BrowserStudyStopped("浏览器未确认任务完成，已停止本轮任务")
+            stop_reason = str(browser_state.get("reason") or "")
+            if stop_reason == "face_timeout":
+                raise BrowserStudyStopped("浏览器人脸识别等待超时，已停止本轮任务，请人工核对")
+            if stop_reason == "page_error":
+                raise BrowserStudyStopped("浏览器学习页校验异常或无权限，已停止本轮任务")
+            # video_mode=auto 下仅在纯播放卡滞/未确认/超时异常时，刷新元数据后切回命令行协议无缝接续
+            logger.warning(
+                "静默浏览器未确认完成（{}），自动切回命令行协议从当前进度接续完成: {}",
+                type(browser_exc).__name__ if browser_exc else (stop_reason or "超时或卡滞"),
+                _job.get("name"),
+            )
+            refreshed_fb = self._refresh_video_status(_session, _job, _type)
+            if refreshed_fb and refreshed_fb.get("dtoken"):
+                _dtoken = refreshed_fb["dtoken"]
+                if refreshed_fb.get("duration") is not None:
+                    duration = int(refreshed_fb["duration"])
+                if refreshed_fb.get("crc"):
+                    _crc = refreshed_fb["crc"]
+                if refreshed_fb.get("key"):
+                    _key = refreshed_fb["key"]
+                rpt_raw = refreshed_fb.get("playTime")
+                if rpt_raw is not None:
+                    try:
+                        rpt = int(rpt_raw)
+                        if rpt > duration and rpt // 1000 <= duration:
+                            rpt = rpt // 1000
+                        if 0 <= rpt <= duration:
+                            play_time = max(play_time, rpt)
+                    except (TypeError, ValueError):
+                        pass
+
+        if _type == "Video" and video_mode == "auto" and need_start_face and not need_playing_face:
+            handoff_state = {}
+            try:
+                from api.browser_video import verify_start_face_and_handoff
+                handoff_res = verify_start_face_and_handoff(
+                    self,
+                    _session,
+                    _course,
+                    _job,
+                    _job_info,
+                    course_enc=course_enc,
+                    browser_channel=browser_ch,
+                    headless=browser_headless,
+                    face_auto_capture=face_auto,
+                    out_state=handoff_state,
+                )
+            except TaskCancelled:
+                raise
+            except Exception as exc:
+                raise BrowserStudyStopped(f"起播人脸验证异常（{type(exc).__name__}），已停止本轮任务") from exc
+            if handoff_res == "finished":
+                return StudyResult.SUCCESS
+            if handoff_res != "handoff":
+                raise BrowserStudyStopped("起播人脸验证未通过或页面异常，已停止本轮任务，请人工核对")
+            # 过完人脸已关浏览器，刷新视频元数据并衔接浏览器已播放进度，防止倒退重播
+            refreshed_after_face = self._refresh_video_status(_session, _job, _type)
+            if refreshed_after_face and refreshed_after_face.get("dtoken"):
+                _dtoken = refreshed_after_face["dtoken"]
+                if refreshed_after_face.get("duration") is not None:
+                    duration = int(refreshed_after_face["duration"])
+                if refreshed_after_face.get("crc"):
+                    _crc = refreshed_after_face["crc"]
+                if refreshed_after_face.get("key"):
+                    _key = refreshed_after_face["key"]
+                rpt_raw = refreshed_after_face.get("playTime")
+                if rpt_raw is not None:
+                    try:
+                        rpt = int(rpt_raw)
+                        if rpt > duration and rpt // 1000 <= duration:
+                            rpt = rpt // 1000
+                        if 0 <= rpt <= duration:
+                            play_time = max(play_time, rpt)
+                    except (TypeError, ValueError):
+                        pass
+            try:
+                browser_pos = int(float(handoff_state.get("current_time") or 0))
+                if browser_pos > play_time:
+                    play_time = min(duration, browser_pos)
+            except (TypeError, ValueError):
+                pass
+
+        last_log_time = play_time
+        last_iter = time.monotonic()
+        last_monitor_at = last_iter
+        # 按剩余原时长留足运行时间，额外允许五分钟处理网络延迟。
+        deadline = last_iter + max(0, duration - play_time) + 300
+        final_checks = 0
+        try:
+            report_base = max(30, int(_job_info.get("reportTimeInterval") or 60))
+        except (TypeError, ValueError):
+            report_base = 60
+        wait_time = max(15, int(report_base + random.uniform(-2, 3)))
+        final_wait_sec = 15
+        last_final_log_at = -1e9
+        started_logged = False
+
+        logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s, 倍速: {_speed}")
+
+        # 视频弹题: 默认只拉取元数据，播放到弹题时间点再作答（避免第 0 秒未播先答）
         quiz_solver = None
         try:
             from api.video_quiz import VideoQuizSolver
             quiz_solver = VideoQuizSolver(self, _session, _course, _job)
-            quiz_solver.prepare()
+            quiz_solver.prepare(solve_immediately=False)
         except Exception as exc:
             logger.warning("视频弹题初始化失败: {}", exc)
             quiz_solver = None
@@ -915,20 +1141,52 @@ class Chaoxing:
         forbidden_retry = 0
         max_forbidden_retry = 2
 
-        passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
-                                                _type, headers=headers, _isdrag=4)
-        if passed:
-            logger.info("任务瞬间完成: {}", _job['name'])
-            return StudyResult.SUCCESS
+        # 仅在显式开启 fast_skip_probe 且学校未禁止拖拽时，才执行旧版第 0 秒秒过试探
+        allow_fast_probe = (
+            bool(self.kwargs.get("fast_skip_probe", False))
+            and str(_job_info.get("ignoreVideoCtrl", "")).strip() != "0"
+        )
+        if allow_fast_probe:
+            passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
+                                                    _type, headers=headers, _isdrag=4)
+            if passed:
+                logger.info("任务瞬间完成: {}", _job['name'])
+                return StudyResult.SUCCESS
+        else:
+            passed = False
 
         pbar = None
         try:
             while not passed:
-                # Sometimes the last request needs to be sent several times to complete the task
-                if play_time - last_log_time >= wait_time or play_time == duration:
+                wait_or_cancel()
+                now_check = time.monotonic()
+                if now_check >= deadline or final_checks >= 20:
+                    logger.error("等待任务确认超时，未确认完成")
+                    return StudyResult.TIMEOUT
 
-                    passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
-                                                            int(play_time), _type, headers=headers)
+                # 遵循真实 H5 播放器心跳序列：起播 isdrag=0 -> 按 reportTimeInterval 发 isdrag=3 -> 结尾 isdrag=4
+                should_report = False
+                isdrag_val = 3
+                is_final = play_time >= duration
+                if not started_logged:
+                    should_report = True
+                    isdrag_val = 4 if is_final else 0
+                elif is_final and (now_check - last_final_log_at >= final_wait_sec or final_checks == 0):
+                    should_report = True
+                    isdrag_val = 4
+                elif (not is_final) and (play_time - last_log_time >= wait_time):
+                    should_report = True
+                    isdrag_val = 3
+
+                if should_report:
+                    if is_final:
+                        final_checks += 1
+                        last_final_log_at = now_check
+                    passed, state = self.video_progress_log(
+                        _session, _course, _job, _job_info, _dtoken, duration,
+                        int(play_time), _type, headers=headers, _isdrag=isdrag_val,
+                    )
+                    started_logged = True
 
                     if state == 403:
                         if forbidden_retry >= max_forbidden_retry:
@@ -939,17 +1197,24 @@ class Chaoxing:
                             "出现403报错, 正在尝试刷新会话状态 (第{}次)",
                             forbidden_retry,
                         )
-                        time.sleep(random.uniform(2, 4))
-                        refreshed_meta = self._recover_after_forbidden(_session, _job, _type)
+                        wait_or_cancel(random.uniform(2, 4))
+                        refreshed_meta = self._recover_after_forbidden(_job, _type)
                         if refreshed_meta and refreshed_meta.get("dtoken") and refreshed_meta.get(
                                 "duration") is not None:
                             _dtoken = refreshed_meta["dtoken"]
                             duration = int(refreshed_meta["duration"])
                             refreshed_play_time = refreshed_meta.get("playTime")
                             if refreshed_play_time is not None:
-                                play_time = int(refreshed_play_time)
-
-                            logger.debug("刷新后的令牌: {}, 持续时间: {}, 播放时间: {}", _dtoken, duration, play_time)
+                                try:
+                                    rpt = int(refreshed_play_time)
+                                    # 兼容毫秒返回值，避免超出 duration
+                                    if rpt > duration and rpt // 1000 <= duration:
+                                        rpt = rpt // 1000
+                                    if 0 <= rpt <= duration:
+                                        play_time = rpt
+                                except (TypeError, ValueError):
+                                    pass
+                            started_logged = False
                             pbar = self._close_pbar_safe(pbar)
                             continue
                         else:
@@ -959,15 +1224,25 @@ class Chaoxing:
                     elif not passed and state != 200:
                         return StudyResult.ERROR
 
-                    wait_time = int(random.uniform(30, 90))
+                    wait_time = max(15, int(report_base + random.uniform(-2, 3)))
                     last_log_time = play_time
-
-                    logger.trace("Progress logged")
+                    logger.trace("Progress logged (isdrag={})", isdrag_val)
 
                 # Uploading the progress takes time, we assume that the video is still playing in the background, this manually calculates the time elapsed
-                dt = (time.time() - last_iter) * _speed
-                last_iter = time.time()
+                now = time.monotonic()
+                dt = (now - last_iter) * _speed
+                last_iter = now
                 play_time = min(duration, play_time + dt)
+
+                # 播放期间每 27~34 秒随机抖动发送 monitor 真人监控心跳
+                next_monitor_gap = getattr(self, "_next_monitor_gap", 30.0)
+                if _job_info.get("knowledgeid") and (now - last_monitor_at >= next_monitor_gap):
+                    last_monitor_at = now
+                    self._next_monitor_gap = random.uniform(27.0, 34.0)
+                    try:
+                        self._send_monitor_heartbeat(_course, {"id": _job_info["knowledgeid"]})
+                    except Exception:
+                        pass
 
                 if quiz_solver is not None:
                     try:
@@ -975,23 +1250,23 @@ class Chaoxing:
                     except Exception as exc:
                         logger.debug("视频弹题复核失败: {}", exc)
 
-                # 检查手动模式锁是否被锁定
-                manual_locked = False
-                try:
-                    manual_locked = TikuManual._manual_lock.locked()
-                except Exception as e:
-                    logger.trace(f"无法检查手动锁状态: {e}")
+                if pbar is None:
+                    raw_name = str(_job.get("name") or "")
+                    short_name = (raw_name[:22] + "…") if len(raw_name) > 23 else raw_name
+                    desc = f"[CLI {_speed:.1f}x] {short_name}"
+                    pbar = tqdm(
+                        total=duration,
+                        initial=int(play_time),
+                        desc=desc,
+                        unit_scale=True,
+                        dynamic_ncols=True,
+                        bar_format='{l_bar}{bar}| {percentage:5.1f}% {n_fmt}/{total_fmt}',
+                        leave=False,
+                    )
+                pbar.n = int(play_time)
+                pbar.refresh()
 
-                if manual_locked:
-                    pbar = self._close_pbar_safe(pbar)
-                else:
-                    if pbar is None:
-                        pbar = tqdm(total=duration, initial=int(play_time), desc=_job["name"],
-                                    unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}', leave=False)
-                    pbar.n = int(play_time)
-                    pbar.refresh()
-
-                time.sleep(gc.THRESHOLD)
+                wait_or_cancel(gc.THRESHOLD)
         finally:
             pbar = self._close_pbar_safe(pbar)
 
@@ -1023,7 +1298,19 @@ class Chaoxing:
             - re module for regular expression matching
         """
         _session = SessionManager.get_session()
-        _url = f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}&knowledgeid={re.findall(r'nodeId_(.*?)-', _job['otherinfo'])[0]}&courseid={_course['courseId']}&clazzid={_course['clazzId']}&jtoken={_job['jtoken']}&_dc={get_timestamp()}"
+        node_matches = re.findall(r'nodeId_(.*?)-', str(_job.get('otherinfo') or ''))
+        if not node_matches:
+            logger.error("文档任务缺少 nodeId 参数，无法提交: {}", _job.get("jobid"))
+            return StudyResult.ERROR
+        try:
+            doc_delay = float(self.kwargs.get("doc_read_delay", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            doc_delay = 0.0
+        if doc_delay > 0:
+            stay = random.uniform(doc_delay * 0.7, doc_delay * 1.3)
+            logger.info("文档任务拟人停留 {:.1f} 秒后完成", stay)
+            wait_or_cancel(stay)
+        _url = f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}&knowledgeid={node_matches[0]}&courseid={_course['courseId']}&clazzid={_course['clazzId']}&jtoken={_job['jtoken']}&_dc={get_timestamp()}"
         _resp = _session.get(_url)
         if _resp.status_code != 200:
             return StudyResult.ERROR
@@ -1031,22 +1318,25 @@ class Chaoxing:
             return StudyResult.SUCCESS
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
-        if self.tiku.DISABLE or not self.tiku:
+        if not self.tiku or self.tiku.DISABLE:
             logger.warning(
                 "题库未配置或已禁用，无法作答章节作业；"
                 "该任务点未提交，不能计为完成，返回失败"
             )
             return StudyResult.ERROR
+        # 每道章节检测独立计数，防止单章重做后跨章永久绕过 cover_rate 检查
+        self.rollback_times = 0
 
         _session = SessionManager.get_session()
         _url = "https://mooc1.chaoxing.com/mooc-ans/api/work"
 
         def is_not_permission_error(exception):
-            return not isinstance(exception, PermissionError)
+            return isinstance(exception, Exception) and not isinstance(exception, PermissionError)
 
         @retry(
             stop=stop_after_attempt(3),
             wait=wait_fixed(1),
+            sleep=wait_or_cancel,
             retry=retry_if_exception(is_not_permission_error),
             reraise=True
         )
@@ -1108,7 +1398,7 @@ class Chaoxing:
             if attempt > 0:
                 logger.warning(
                     f"章节检测重做第 {attempt}/{max_retries} 轮，携带上一轮错误反馈重新作答")
-                time.sleep(2)
+                wait_or_cancel(2)
 
             # 1. 获取题目
             final_resp = {}
@@ -1136,7 +1426,8 @@ class Chaoxing:
                 except Exception as e:
                     logger.warning(f"设置题库错误反馈失败: {e}")
 
-            # 3. 搜题
+            # 3. 搜题（记录作答起始时间，避免 0 秒秒交）
+            work_start_ts = time.monotonic()
             total_questions = len(questions["questions"])
             found_answers = 0
             answers = self.tiku.query_all(questions["questions"], query_delay=query_delay)
@@ -1215,17 +1506,16 @@ class Chaoxing:
                 logger.info(f'{q["title"]} 填写答案为 {answer}')
             cover_rate = (found_answers / total_questions) * 100
             logger.info(f"章节检测题库覆盖率： {cover_rate:.0f}%")
-            # 提交模式  现在与题库绑定,留空直接提交, 1保存但不提交
-            is_manual_mode = (
-                    getattr(self.tiku, 'is_manual', False) or
-                    self.tiku.__class__.__name__ == 'TikuManual' or
-                    (self.tiku.__class__.__name__ == 'TikuFallback' and any(
-                        getattr(p, 'is_manual', False) or p.__class__.__name__ == 'TikuManual' for p in
-                        getattr(self.tiku, 'providers', [])))
-            )
+            submit_low_cover = bool(getattr(self.tiku, "SUBMIT_LOW_COVER", False))
+            low_cover = cover_rate < self.tiku.COVER_RATE * 100
             if self.tiku.get_submit_params() == "1":
                 questions["pyFlag"] = "1"
-            elif is_manual_mode or cover_rate >= self.tiku.COVER_RATE * 100 or self.rollback_times >= 1:
+            elif (not low_cover) or self.rollback_times >= 1 or submit_low_cover:
+                if low_cover and submit_low_cover and self.rollback_times < 1:
+                    logger.info(
+                        f"章节检测题库覆盖率低于{self.tiku.COVER_RATE * 100:.0f}%（{cover_rate:.0f}%），"
+                        "已开启 submit_low_cover，未命中题随机作答后仍提交"
+                    )
                 questions["pyFlag"] = ""
             else:
                 questions["pyFlag"] = "1"
@@ -1251,32 +1541,49 @@ class Chaoxing:
 
             del questions["questions"]
 
-            # 4. 提交
+            # 拟人作答驻留时间：避免从拉取试卷到提交仅隔百毫秒
+            try:
+                per_q_delay = float(self.kwargs.get("work_delay_per_question", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                per_q_delay = 0.0
+            if per_q_delay > 0 and total_questions > 0:
+                target_wait = min(
+                    180.0,
+                    max(12.0, total_questions * random.uniform(per_q_delay * 0.75, per_q_delay * 1.25)),
+                )
+                elapsed_work = time.monotonic() - work_start_ts
+                remain_wait = target_wait - elapsed_work
+                if remain_wait > 0:
+                    logger.info(f"章节测验拟人停留 {remain_wait:.1f} 秒后提交（{total_questions} 题）")
+                    wait_or_cancel(remain_wait)
+
+            # 4. 提交（继承当前账号虚拟终端档案请求头，避免同会话 UA/sec-ch-ua 版本分裂）
+            work_headers = SessionManager.get_active_headers()
+            work_headers.update({
+                "Host": "mooc1.chaoxing.com",
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/javascript, */*; q=0.01",
+                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                "Origin": "https://mooc1.chaoxing.com",
+                "Sec-Fetch-Site": "same-origin",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Dest": "empty",
+            })
             res = _session.post(
                 "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNew",
                 data=questions,
-                headers={
-                    "Host": "mooc1.chaoxing.com",
-                    "sec-ch-ua-platform": '"Windows"',
-                    "X-Requested-With": "XMLHttpRequest",
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0",
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                    "sec-ch-ua": '"Microsoft Edge";v="129", "Not=A?Brand";v="8", "Chromium";v="129"',
-                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                    "sec-ch-ua-mobile": "?0",
-                    "Origin": "https://mooc1.chaoxing.com",
-                    "Sec-Fetch-Site": "same-origin",
-                    "Sec-Fetch-Mode": "cors",
-                    "Sec-Fetch-Dest": "empty",
-                    "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6,ja;q=0.5",
-                },
+                headers=work_headers,
             )
             if res.status_code == 200:
-                res_json = res.json()
-                if res_json["status"]:
-                    logger.info(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题成功 -> {res_json["msg"]}')
+                try:
+                    res_json = res.json()
+                except ValueError:
+                    logger.error("章节检测提交返回非 JSON 响应")
+                    return StudyResult.ERROR
+                if res_json.get("status"):
+                    logger.info(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题成功 -> {res_json.get("msg", "")}')
                 else:
-                    logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res_json["msg"]}')
+                    logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res_json.get("msg", "")}')
                     return StudyResult.ERROR
             else:
                 logger.error(f'{"提交" if questions["pyFlag"] == "" else "保存"}答题失败 -> {res.text}')
@@ -1377,7 +1684,7 @@ class Chaoxing:
             except Exception as e:
                 logger.warning(f"获取章节检测作答记录失败 (第{attempt + 1}次): {e}")
             if attempt < 4:
-                time.sleep(1.5)
+                wait_or_cancel(1.5)
 
         if not records:
             # 兜底：重新访问题目页判断是否已通过（详情页=已提交有成绩；可编辑页=未通过可重做）
@@ -1415,9 +1722,10 @@ class Chaoxing:
                         "times": 0,
                     }
                 elif '正确答案' in html and '我的答案' in html:
-                    # 已提交详情页：解析成绩与对错
+                    # 已提交详情页：解析成绩与对错并自动沉淀正确答案入本地主库
                     detail = _parse_work_record_detail(html)
                     if detail:
+                        self._harvest_work_detail_to_bank(detail)
                         feedback = []
                         all_correct = True
                         unknown = 0
@@ -1484,6 +1792,8 @@ class Chaoxing:
             logger.warning("章节检测作答详情解析为空，跳过成绩检查")
             return None
 
+        self._harvest_work_detail_to_bank(detail)
+
         # 3. 逐题判断对错，收集错误反馈（解析失配的题跳过并计数, 避免误判全错）
         feedback = []
         all_correct = True
@@ -1513,11 +1823,110 @@ class Chaoxing:
             "unknown": unknown,
         }
 
+    def _harvest_work_detail_to_bank(self, detail: list[dict]) -> None:
+        """章节测验查错后将解析出的正确答案自动沉淀写入本地统一主库。"""
+        if not detail or not self.kwargs.get("auto_harvest_bank", False):
+            return
+        try:
+            from api.bank_store import BankStore, resolve_bank_dir
+            import os
+            bank_dir = str(self.kwargs.get("bank_dir") or "").strip()
+            if not bank_dir and getattr(self, "tiku", None) is not None:
+                bank_dir = str(getattr(self.tiku, "bank_dir", "") or "").strip()
+            resolved = resolve_bank_dir(bank_dir, prefer_existing_only=False)
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            BankStore(resolved, project_root=root).harvest_work_detail(detail)
+        except Exception as exc:
+            logger.debug("章节测验自动沉淀题库跳过: {}", exc)
+
+    def _run_special_read_once(self, _session, _course, _job, _job_info) -> bool:
+        from datetime import date
+        import json, os
+        key = (
+            str(_course.get("courseId", "")),
+            str(_course.get("clazzId", "")),
+            str(_job.get("djobid") or _job.get("jobid") or _job.get("id") or ""),
+        )
+        done_set = getattr(self, "_special_read_done", None)
+        lock = getattr(self, "_special_read_lock", None)
+        if done_set is not None and lock is not None:
+            with lock:
+                if key in done_set:
+                    logger.info(
+                        f"专题阅读《{_job.get('title', '')}》本次运行已记录过阅读时长（次日回填），跳过重复刷"
+                    )
+                    return True
+        # 若启用了跨重启自然日去重，检查今日是否已打点过该专题阅读
+        persist_file = str(self.kwargs.get("special_read_state_file") or "").strip()
+        today = date.today().isoformat()
+        flat_key = "|".join(key)
+        if persist_file and os.path.isfile(persist_file):
+            try:
+                with open(persist_file, "r", encoding="utf-8") as fp:
+                    saved = json.load(fp)
+                if isinstance(saved, dict) and flat_key in (saved.get(today) or []):
+                    logger.info(
+                        f"专题阅读《{_job.get('title', '')}》今日 ({today}) 已记录过阅读时长（次日回填），跳过重复刷"
+                    )
+                    if done_set is not None and lock is not None:
+                        with lock:
+                            done_set.add(key)
+                    return True
+            except Exception:
+                pass
+
+        from api.special_read import open_special_read
+        wait_sec = self.kwargs.get("special_read_seconds")
+        ch = self.kwargs.get("browser_channel")
+        ok = open_special_read(_session, _course, _job, _job_info, wait_seconds=wait_sec, browser_channel=ch)
+        if ok and done_set is not None and lock is not None:
+            with lock:
+                done_set.add(key)
+        if ok and persist_file:
+            try:
+                from api.bank_store import _atomic_write_json, _interprocess_lock
+                with _interprocess_lock(persist_file):
+                    saved = {}
+                    if os.path.isfile(persist_file):
+                        with open(persist_file, "r", encoding="utf-8") as fp:
+                            saved = json.load(fp)
+                    if not isinstance(saved, dict):
+                        saved = {}
+                    today_list = list(saved.get(today) or [])
+                    if flat_key not in today_list:
+                        today_list.append(flat_key)
+                    # 仅保留今日记录，自动清理历史天
+                    _atomic_write_json(persist_file, {today: today_list})
+            except Exception:
+                pass
+        return ok
+
     def study_read(self, _course, _job, _job_info) -> StudyResult:
         """
-        阅读任务学习, 仅完成任务点, 并不增长时长
+        阅读任务学习。
+        普通阅读：调用 /ananas/job/readv2 完成任务点。
+        专题阅读（readjobv2，无顶层 jobid）：旧接口无效，改走阅读门户
+        记录当天阅读时长；平台按次日回填完成状态，详见 api/special_read.py。
         """
         _session = SessionManager.get_session()
+        if _job.get("special"):
+            logger.info(f"识别为专题阅读任务: {_job.get('title', '')}，改走阅读门户记录阅读时长")
+            try:
+                if self._run_special_read_once(_session, _course, _job, _job_info):
+                    logger.info("专题阅读已记录当天阅读时长（平台次日更新完成状态）")
+                    return StudyResult.SUCCESS
+            except Exception as exc:
+                logger.warning(f"专题阅读处理失败: {exc}")
+            logger.error("专题阅读任务未能在自动阅读页留下记录，请按上方提示手动打开阅读页并停留")
+            return StudyResult.ERROR
+        try:
+            read_delay = float(self.kwargs.get("doc_read_delay", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            read_delay = 0.0
+        if read_delay > 0:
+            stay = random.uniform(read_delay * 0.7, read_delay * 1.3)
+            logger.info("普通阅读任务拟人停留 {:.1f} 秒后提交", stay)
+            wait_or_cancel(stay)
         _resp = _session.get(
             url="https://mooc1.chaoxing.com/ananas/job/readv2",
             params={
@@ -1529,12 +1938,30 @@ class Chaoxing:
             },
         )
         if _resp.status_code != 200:
-            logger.error(f"阅读任务学习失败 -> [{_resp.status_code}]{_resp.text}")
+            logger.error(f"阅读任务学习失败 -> [{_resp.status_code}]")
             return StudyResult.ERROR
-        else:
+        try:
             _resp_json = _resp.json()
-            logger.info(f"阅读任务学习 -> {_resp_json['msg']}")
+        except Exception:
+            logger.error("阅读任务学习失败 -> 响应不是 JSON")
+            return StudyResult.ERROR
+        _msg = str(_resp_json.get("msg", ""))
+        if _resp_json.get("status") or "已完成" in _msg or "已经完成" in _msg:
+            logger.info(f"阅读任务学习 -> {_msg}")
             return StudyResult.SUCCESS
+        # 兼容 read 卡片标记遗漏的情况：旧接口报参数无效时按专题阅读再尝试一次
+        if "无效" in _msg or "illegal" in _msg.lower():
+            logger.warning(f"阅读任务学习 -> {_msg}，按专题阅读(readjobv2)重试")
+            try:
+                if self._run_special_read_once(_session, _course, _job, _job_info):
+                    logger.info("专题阅读已记录当天阅读时长（平台次日更新完成状态）")
+                    return StudyResult.SUCCESS
+            except Exception as exc:
+                logger.warning(f"专题阅读处理失败: {exc}")
+            logger.error("专题阅读任务未能自动记录，请检查阅读页或手动打开阅读页停留")
+            return StudyResult.ERROR
+        logger.error(f"阅读任务学习失败 -> {_msg}")
+        return StudyResult.ERROR
 
     def _send_monitor_heartbeat(self, course, point):
         """
@@ -1556,10 +1983,17 @@ class Chaoxing:
             "jsoncallback": callback,
             "t": get_timestamp(),
         }
+        course_enc = ""
+        cache = getattr(self, "_course_enc_cache", None)
+        if isinstance(cache, dict):
+            course_enc = str(
+                cache.get((str(course.get("courseId") or ""), str(course.get("clazzId") or ""))) or ""
+            )
+        enc_part = f"&enc={course_enc}" if course_enc else ""
         referer_url = (
             f"https://mooc1.chaoxing.com/mycourse/studentstudy?"
             f"chapterId={point['id']}&courseId={course['courseId']}"
-            f"&clazzid={course['clazzId']}&cpi={course['cpi']}&mooc2=1"
+            f"&clazzid={course['clazzId']}&cpi={course['cpi']}{enc_part}&mooc2=1"
         )
         try:
             session = SessionManager.get_session()
@@ -1698,7 +2132,7 @@ class Chaoxing:
                 self._send_monitor_heartbeat(course, point)
 
                 # 第 3 步：停留 30 秒（模拟前端 setInterval 间隔）
-                time.sleep(30)
+                wait_or_cancel(30)
 
                 # 第 4 步：再次发送 monitor 心跳包（模拟 setInterval 触发的第二次心跳）
                 self._send_monitor_heartbeat(course, point)

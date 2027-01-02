@@ -1,0 +1,182 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+
+  --radius-xs: 4px;
+  --radius-sm: 4px;
+  --radius-md: var(--radius);
+  --radius-lg: var(--radius);
+  --radius-xl: var(--radius);
+
+  --color-frame: var(--frame);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary-tint: var(--primary-tint);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-sidebar-active: var(--sidebar-active);
+  --color-sidebar-active-border: var(--sidebar-active-border);
+  --color-input-surface: var(--input-surface);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-signal: var(--signal);
+  --color-signal-tint: var(--signal-tint);
+  --color-warning: var(--warning);
+  --color-warning-tint: var(--warning-tint);
+  --color-win-close: var(--win-close);
+  --color-win-close-foreground: var(--win-close-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+}
+
+/* Survey GT Paper-White Light Palette */
+:root {
+  --radius: 6px;
+  --frame: #f1f2f4;
+  --background: #fafafb;
+  --foreground: #111317;
+  --card: #ffffff;
+  --card-foreground: #111317;
+  --popover: #ffffff;
+  --popover-foreground: #111317;
+  --primary: #1d63ed;
+  --primary-foreground: #ffffff;
+  --primary-tint: rgba(29, 99, 237, 0.1);
+  --secondary: #eaecef;
+  --secondary-foreground: #111317;
+  --muted: #eceef1;
+  --muted-foreground: #5a606b;
+  --accent: #e5e7eb;
+  --accent-foreground: #111317;
+  --sidebar-active: #ffffff;
+  --sidebar-active-border: #dadce1;
+  --input-surface: #f4f4f5;
+  --destructive: #dc2626;
+  --destructive-foreground: #ffffff;
+  --signal: #16a34a;
+  --signal-tint: rgba(22, 163, 74, 0.11);
+  --warning: #b45309;
+  --warning-tint: rgba(180, 83, 9, 0.11);
+  --win-close: #c42b1c;
+  --win-close-foreground: #ffffff;
+  --border: #dadce1;
+  --input: #cfd3da;
+  --ring: #1d63ed;
+}
+
+/* Survey GT Graphite Dark Palette (Default) */
+.dark {
+  --radius: 6px;
+  --frame: #141517;
+  --background: #0b0c0e;
+  --foreground: #f4f5f7;
+  --card: #1c1c1e;
+  --card-foreground: #f4f5f7;
+  --popover: #1c1c1e;
+  --popover-foreground: #f4f5f7;
+  --primary: #4f8bff;
+  --primary-foreground: #ffffff;
+  --primary-tint: rgba(79, 139, 255, 0.14);
+  --secondary: #232325;
+  --secondary-foreground: #f4f5f7;
+  --muted: #232325;
+  --muted-foreground: #949ba6;
+  --accent: #24262b;
+  --accent-foreground: #f4f5f7;
+  --sidebar-active: #1c1d20;
+  --sidebar-active-border: rgba(255, 255, 255, 0.09);
+  --input-surface: #232325;
+  --destructive: #ef4444;
+  --destructive-foreground: #ffffff;
+  --signal: #22c55e;
+  --signal-tint: rgba(34, 197, 94, 0.13);
+  --warning: #f59e0b;
+  --warning-tint: rgba(245, 158, 11, 0.13);
+  --win-close: #c42b1c;
+  --win-close-foreground: #ffffff;
+  --border: #2b2c30;
+  --input: #34363c;
+  --ring: #4f8bff;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    background-color: var(--frame);
+    color: var(--foreground);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.45;
+  }
+
+  button:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  /* Crisp flat scrollbar matching Survey GT desktop */
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--border);
+    border-radius: 4px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--muted-foreground);
+  }
+}
+
+/* Critically-damped view reveal without bounce */
+@keyframes cx-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cx-view-enter {
+  animation: cx-view-in 150ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cx-view-enter {
+    animation: none;
+  }
+}

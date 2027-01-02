@@ -93,6 +93,20 @@ class ParseWorkRecordDetailTest(unittest.TestCase):
         self.assertEqual(qs[0]['my_answer'], 'A')
         self.assertEqual(qs[0]['correct_answer'], '')
 
+    def test_marking_dui_infers_correct_answer(self):
+        """已批阅页仅展示我的答案+绿勾 marking_dui 时，应将我的答案识别为正确答案。"""
+        html = _detail_html(
+            '<div class="newAnswerBx"><div class="myAnswer">'
+            '<span class="answerFont fl">我的答案：</span>'
+            '<div class="fl answerCon">C</div></div>'
+            '<div class="CorrectOrNot fl"><span class="marking_dui"></span></div></div>'
+        )
+        qs = _parse_work_record_detail(html)
+        self.assertEqual(len(qs), 1)
+        self.assertTrue(qs[0]['parse_ok'])
+        self.assertEqual(qs[0]['my_answer'], 'C')
+        self.assertEqual(qs[0]['correct_answer'], 'C')
+
 
 if __name__ == '__main__':
     unittest.main()
